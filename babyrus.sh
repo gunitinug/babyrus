@@ -438,7 +438,7 @@ enforce_touch_files
 # Tweak this to set external apps.
 declare -A EXTENSION_COMMANDS=(
     ["txt"]="geany"
-    ["pdf"]="zathura"
+    ["pdf"]="evince"
     ["epub"]="okular"
     ["mobi"]="okular"
     ["azw3"]="okular"
@@ -2654,6 +2654,31 @@ Empty input lists ALL tags." 12 "$EB_WIDTH" "$filter" 3>&1 1>&2 2>&3) && { filte
             __RESET_FILTER__) filter=""; page=0 ;;
             __NEXT_PAGE__)    (( page++ )) ;;
             __PREV_PAGE__)    (( page-- )) ;;
+            *)
+                # An individual tag was chosen: show info on all assets carrying it.
+                local report="" line_ tg found=0 count=0 sep
+                sep=$'\n--------------------------------------------------\n\n'
+                while IFS= read -r line_; do
+                    [[ -z "$line_" ]] && continue
+                    local -a etags=()
+                    IFS=',' read -ra etags <<< "${line_##*|}"
+                    for tg in "${etags[@]}"; do
+                        tg="${tg#"${tg%%[![:space:]]*}"}"; tg="${tg%"${tg##*[![:space:]]}"}"
+                        if [[ "$tg" == "$choice" ]]; then found=1; break; fi
+                    done
+                    if (( found )); then
+                        found=0
+                        (( count++ ))
+                        [[ -n "$report" ]] && report+="$sep"
+                        report+="$(format_file_info "$line_")"$'\n'
+                    fi
+                done < "$EBOOKS_DB"
+                if (( count == 0 )); then
+                    whiptail --title "Tag: $choice" --msgbox "No registered assets carry this tag." 8 60
+                else
+                    whiptail --scrolltext --title "Tag '$choice' - $count asset(s)" --msgbox "$report" 25 155
+                fi
+                ;;
         esac
     done
 }
@@ -3493,6 +3518,26 @@ parse_expr() {
     fi
 }
 
+# Prints the note files (one per line) whose asset list (4th field of
+# $NOTES_DB: path1#chapters;path2#chapters) links the asset given as $1.
+# Prints nothing when no note uses the asset.
+notes_using_asset() {
+    local asset="$1" ndb="$NOTES_DB"
+    [[ -f "$ndb" && -s "$ndb" ]] || return 0
+    EB_ASSET="$asset" awk -F'|' '
+        $4 == "" { next }
+        {
+            n = split($4, a, ";")
+            for (i = 1; i <= n; i++) {
+                p = a[i]
+                k = index(p, "#")
+                if (k > 0) p = substr(p, 1, k - 1)
+                if (p == ENVIRON["EB_ASSET"]) { print $2; break }
+            }
+        }
+    ' "$ndb" | sort -u
+}
+
 # Formats string for individual file info.
 format_file_info() {
     local selected_line="$1"
@@ -3521,6 +3566,15 @@ format_file_info() {
     echo ""
     echo "File size:"
     echo "$(du -h "$file_with_path" | cut -f1)"
+    echo ""
+    echo "Used by note(s):"
+    local used_by
+    used_by="$(notes_using_asset "$file_with_path")"
+    if [[ -n "$used_by" ]]; then
+        echo "$used_by"
+    else
+        echo "(none)"
+    fi
 }
 
 # Depends on parser code above for parsing custom boolean patterns to be used here.
