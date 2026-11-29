@@ -3559,6 +3559,26 @@ notes_using_asset() {
     ' "$ndb" | sort -u
 }
 
+# Removes the given assets (paths, one per argument) from $NOTES_EBOOKS_DB
+# (one exact path per line). Callers must only pass assets that no note file
+# links any more (see notes_using_asset).
+prune_assets_from_notes_ebooks_db() {
+    (( $# > 0 )) || return 0
+    [[ -f "$NOTES_EBOOKS_DB" ]] || return 0
+    local list tmp
+    list=$(mktemp) || return 1
+    tmp=$(mktemp) || { rm -f -- "$list"; return 1; }
+    printf '%s\n' "$@" > "$list"
+    awk '
+        FILENAME == ARGV[1] { rm[$0] = 1; next }
+        !($0 in rm)
+    ' "$list" "$NOTES_EBOOKS_DB" > "$tmp" || { rm -f -- "$list" "$tmp"; return 1; }
+    chmod --reference="$NOTES_EBOOKS_DB" "$tmp" 2>/dev/null
+    mv -- "$tmp" "$NOTES_EBOOKS_DB" || { rm -f -- "$list" "$tmp"; return 1; }
+    rm -f -- "$list"
+    return 0
+}
+
 # Formats string for individual file info.
 format_file_info() {
     local selected_line="$1"
@@ -6519,6 +6539,17 @@ update_note_in_db() {
     local old_line=$(grep -F "|${note_path}|" "$NOTES_DB")
     local new_line="${note_title}|${note_path}|${tags_str}|${ebooks_str}"
 
+    # Remember which assets this note had BEFORE the update, so that assets
+    # removed from it can be dropped from $NOTES_EBOOKS_DB when no other note
+    # file uses them any more.
+    local -a prev_assets=()
+    local _prev_entry
+    local _old_f4="${old_line#*|*|*|}"
+    IFS=';' read -ra _prev_entries <<< "$_old_f4"
+    for _prev_entry in "${_prev_entries[@]}"; do
+        [[ -n "$_prev_entry" ]] && prev_assets+=("${_prev_entry%%#*}")
+    done
+
     # Use temp file to update NOTES_DB
     local temp_db
     temp_db=$(mktemp)
@@ -6533,6 +6564,22 @@ update_note_in_db() {
     if ! mv "$temp_db" "$NOTES_DB"; then
         whiptail --msgbox "Failed to update the note in the database." 8 50 >/dev/tty
         return 1
+    fi
+
+    # Assets removed from this note and no longer attached to any note file:
+    # remove them from $NOTES_EBOOKS_DB too.
+    local _kept _asset _e
+    local -a orphaned_assets=()
+    for _asset in "${prev_assets[@]}"; do
+        _kept=0
+        for _e in "${ebook_entries[@]}"; do
+            [[ "${_e%%#*}" == "$_asset" ]] && { _kept=1; break; }
+        done
+        (( _kept )) && continue
+        [[ -z "$(notes_using_asset "$_asset")" ]] && orphaned_assets+=("$_asset")
+    done
+    if (( ${#orphaned_assets[@]} > 0 )); then
+        prune_assets_from_notes_ebooks_db "${orphaned_assets[@]}"
     fi
 
     whiptail --msgbox "Note attributes updated successfully." 8 50 >/dev/tty
