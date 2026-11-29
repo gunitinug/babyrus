@@ -1135,6 +1135,27 @@ format_tags_short() {
     fi
 }
 
+# Asset tags lookup for the 'Open asset' pick lists. asset_tags_load reads
+# $EBOOKS_DB (path|tag1,tag2,...) once; asset_menu_label PATH then prints the
+# truncated path followed by its tags in the usual [tag1,tag2,tag3 +N] format.
+declare -gA ASSET_TAGS_BY_PATH=()
+asset_tags_load() {
+    ASSET_TAGS_BY_PATH=()
+    local p t
+    if [[ -r "${EBOOKS_DB:-}" ]]; then
+        while IFS='|' read -r p t; do
+            [[ -n "$p" ]] && ASSET_TAGS_BY_PATH["$p"]="$t"
+        done < "$EBOOKS_DB"
+    fi
+    return 0
+}
+asset_menu_label() {
+    local path="$1" d f
+    d="$(truncate_dirname "$(dirname "$path")" 50)"
+    f="$(truncate_filename "$(basename "$path")" 50)"
+    printf '%s/%s %s' "$d" "$f" "$(format_tags_short "${ASSET_TAGS_BY_PATH[$path]:-}")"
+}
+
 # Same logic as format_tags_short() for use inside awk programs. Paste this
 # text into the awk program: it defines fmt_tags(tags).
 AWK_FMT_TAGS='
@@ -5154,6 +5175,15 @@ generate_trunc_manage_ebooks_menu() {
     # If input_array is empty return
     [[ ${#input_array[@]} -eq 0 ]] && return 1
     
+    # Asset tags come from the global asset database (path|tag1,tag2,...).
+    local -A asset_tags_by_path=()
+    local db_path db_tags
+    if [[ -r "$EBOOKS_DB" ]]; then
+        while IFS='|' read -r db_path db_tags; do
+            [[ -n "$db_path" ]] && asset_tags_by_path["$db_path"]="$db_tags"
+        done < "$EBOOKS_DB"
+    fi
+
     local idx=1
     # Process pairs of elements
     for ((i = 0; i < ${#input_array[@]}; i += 2)); do
@@ -5181,7 +5211,7 @@ generate_trunc_manage_ebooks_menu() {
         #echo "$trunc_chapters" >&2
 
         # Add to result array
-        TRUNC_MANAGE_EBOOKS_MENU+=("${idx}:${truncated_path}" "$trunc_chapters")
+        TRUNC_MANAGE_EBOOKS_MENU+=("${idx}:${truncated_path} $(format_tags_short "${asset_tags_by_path[$full_path]:-}")" "$trunc_chapters")
         (( idx++ ))
     done
 }
@@ -6594,6 +6624,106 @@ edit_note() {
     done
 }
 
+# Add/manage the assets linked to ONE note, as a workflow of its own (the same
+# asset editor that 'Edit Note' -> 'Assets' uses: add assets, remove assets,
+# edit chapters/pages/bookmarks). Changes are saved to the notes databases as
+# soon as the user leaves the editor, so there is no separate Save step.
+# $1: note file path.
+manage_note_assets() {
+    local target="$1"
+    [[ -n "$target" ]] || return 1
+
+    # Do not leak the note globals used by the add/edit note workflows.
+    local saved_note_path="${note_path:-}" saved_note_title="${note_title:-}"
+    local -a saved_tags=("${current_tags[@]:-}") saved_entries=("${ebook_entries[@]:-}")
+
+    note_path="$target"
+    if ! load_note_data; then
+        whiptail --msgbox "Error loading note data." 8 50 >/dev/tty
+        note_path="$saved_note_path"; note_title="$saved_note_title"
+        current_tags=("${saved_tags[@]}"); ebook_entries=("${saved_entries[@]}")
+        return 1
+    fi
+
+    local before after
+    before="$(printf '%s\n' "${ebook_entries[@]:-}")"
+
+    manage_ebooks
+
+    after="$(printf '%s\n' "${ebook_entries[@]:-}")"
+    if [[ "$before" != "$after" ]]; then
+        update_note_in_db
+    fi
+
+    note_path="$saved_note_path"; note_title="$saved_note_title"
+    current_tags=("${saved_tags[@]}"); ebook_entries=("${saved_entries[@]}")
+    return 0
+}
+
+# Manage Notes -> Add/Manage Assets: choose any note (with the usual glob and
+# tag filters), then add/manage its assets. Repeats until the user goes Back.
+add_manage_note_assets() {
+    if [[ ! -f "$NOTES_DB" || ! -s "$NOTES_DB" ]]; then
+        whiptail --msgbox "No notes found. Add at least one note and try again." 8 60 >/dev/tty
+        return 1
+    fi
+
+    np_reset
+    NP_SRC_FILE="$NOTES_DB"
+
+    local selected_path
+    while np_pick_note "Add/Manage Assets - Choose Note" "Choose the note whose assets you want to add or manage:"; do
+        IFS='|' read -r _ selected_path _ <<< "$NP_SELECTED_LINE"
+        [[ -z "$selected_path" ]] && continue
+        manage_note_assets "$selected_path"
+        [[ -s "$NOTES_DB" ]] || break
+    done
+}
+
+# Do Stuff by Tag -> Add/manage assets. Args: NOTES_DB style lines.
+manage_assets_from_filtered() {
+    if [[ $# -eq 0 ]]; then
+        whiptail --msgbox "No notes found in database" 8 40
+        return 1
+    fi
+
+    local selected_path
+    while true; do
+        NT_PICK_PROMPT="Choose the note whose assets you want to add or manage." nt_pick_note_line "Add/Manage Assets - Choose Note" "$@" || break
+        IFS='|' read -r _ selected_path _ <<< "$NT_PICKED_LINE"
+        [[ -z "$selected_path" ]] && break
+        manage_note_assets "$selected_path"
+    done
+}
+
+# Manage Goals -> Add/manage assets (from the linked notes list). Args:
+# NOTES_DB style lines of the linked notes currently shown.
+manage_assets_of_linked_notes() {
+    if (($# == 0)); then
+        whiptail --msgbox "No linked notes to choose from." 8 50
+        return 1
+    fi
+
+    local line p
+    local -a paths=()
+    for line in "$@"; do
+        [[ -z "$line" ]] && continue
+        IFS='|' read -r _ p _ <<< "$line"
+        [[ -n "$p" ]] && paths+=("$p")
+    done
+
+    GOALS_NOTE_GLOB=""
+    GOALS_NOTE_TAGFILTER=""
+    local GOALS_NOTE_TITLE_MODE=1
+    local GOALS_NOTE_TAGMENU_FULL=1
+    while goals_pick_note "Add/Manage Assets - Choose Linked Note" \
+            "Choose a linked note whose assets you want to add or manage" \
+            "${paths[@]}"; do
+        manage_note_assets "$GOALS_PICKED_NOTE_PATH"
+    done
+    return 0
+}
+
 paginate_get_notes() {
     # Clear any previous selection
     SELECTED_ITEM=""
@@ -6859,20 +6989,12 @@ get_ebooks() {
     [[ ${#ebooks[@]} -eq 0 ]] && { whiptail --msgbox "No assets associated with the note." 8 50 >/dev/tty; return 1; }
 
     local ebook_options=()
+    asset_tags_load
     for i in "${!ebooks[@]}"; do
         local ebook_path=$(cut -d'#' -f1 <<< "${ebooks[$i]}")
 
-        # Truncate ebook path
-        local dir_tr filename_tr ebook_path_tr
-        dir_tr="$(dirname "$ebook_path")"
-        dir_tr="$(truncate_dirname "$dir_tr" 50)"
-        filename_tr="$(basename "$ebook_path")"
-        filename_tr="$(truncate_filename "$filename_tr" 50)"
-        ebook_path_tr="${dir_tr}/${filename_tr}"
-
-        # Menu options, now truncated
-        #ebook_options+=("$((i+1))" "$ebook_path")
-        ebook_options+=("$((i+1))" "${ebook_path_tr}")
+        # Menu options: truncated path followed by the asset tags.
+        ebook_options+=("$((i+1))" "$(asset_menu_label "$ebook_path")")
     done
 
     local selected_ebook_tag
@@ -8664,10 +8786,10 @@ After creating a new note, you can choose to associate it to a project file. Aft
 
         local choice
         choice=$(whiptail --title "Do Stuff by Tag - Step 2: Choose Action" --menu "${status_text}\n\nChoose what to do with the notes carrying this tag:" \
-            24 100 13 \
+            25 100 14 \
             "__CHANGE_TAG__" "Filter the notes by a different tag" \
             "__REVERT_TAG__" "Filter by the original tag again (${original_tag})" \
-            "Lookup" "" "$add_note_label" "" "Copy note content to clipboard" "" "Edit note" "" "Open associated asset" "" "Associate URL to note" "" \
+            "Lookup" "" "$add_note_label" "" "Copy note content to clipboard" "" "Edit note" "" "Open associated asset" "" "Add/manage assets" "" "Associate URL to note" "" \
             "Dissociate URL from note" "" "Open URL" "" "Print note using printer" "" "Associate note to project" "" "$add_tag_label" "" \
             3>&1 1>&2 2>&3) || return  # Explicit cancellation handling
 
@@ -8724,6 +8846,9 @@ After creating a new note, you can choose to associate it to a project file. Aft
             "Open associated asset")
                 open_note_ebook_page_from_filtered "${FILTERED_NOTES_BY_TAG[@]}"
                 ;;
+            "Add/manage assets")
+                manage_assets_from_filtered "${FILTERED_NOTES_BY_TAG[@]}"
+                ;;
             "Associate URL to note")
                 assoc_url_to_note_by_tag "${FILTERED_NOTES_BY_TAG[@]}"
                 ;;
@@ -8750,7 +8875,7 @@ After creating a new note, you can choose to associate it to a project file. Aft
 open_ebook_note_from_global_list() {
     # Initial message
     whiptail --title "Open Asset File From Global List" \
-         --msgbox "This feature allows you to open an asset file from global list.\n\nNarrow the list down with __APPLY_GLOB__ / __RESET_GLOB__ (glob on the full asset file path or on the file name alone)." 12 78
+         --msgbox "This feature allows you to open an asset file from global list.\n\nNarrow the list down with __APPLY_GLOB__ / __RESET_GLOB__ (glob on the full asset file path or on the file name alone) and __FILTER_BY_TAG__ / __RESET_FILTER__ (asset tags)." 14 90
 
     # Check if the database file exists
     if [[ ! -f "$NOTES_EBOOKS_DB" || ! -s "$NOTES_EBOOKS_DB" ]]; then
@@ -8759,18 +8884,32 @@ open_ebook_note_from_global_list() {
     fi
 
     # Same list as the Manage eBooks lists: 155 wide, 50 items per page,
-    # __APPLY_GLOB__ / __RESET_GLOB__ on top. The lines have no tags.
-    EB_SRC_FILE="$NOTES_EBOOKS_DB"
-    EB_NO_TAGS=1
+    # __APPLY_GLOB__ / __RESET_GLOB__ / __FILTER_BY_TAG__ on top. The global
+    # list only holds paths, so build path|tags lines with the asset tags taken
+    # from $EBOOKS_DB (a path that is no longer registered gets no tags).
+    local src
+    src=$(mktemp) || return 1
+    awk -F'|' '
+        NR == FNR { tags[$1] = $2; next }
+        NF { print $0 "|" tags[$0] }
+    ' "$EBOOKS_DB" "$NOTES_EBOOKS_DB" | sort -u > "$src"
+
     ebooks_filter_reset
+    EB_SRC_FILE="$src"
+    EB_NO_TAGS=0
     EB_PATH_MAX=120
+    EB_TAG_PICK=1
+    EB_NO_TAG_ITEM=1
 
     local rc=0
     ebooks_pick_file "Open Asset - Choose Asset From Global List" "Choose the registered asset to open:" || rc=1
     EB_NO_TAGS=0
+    EB_SRC_FILE=""
+    rm -f "$src"
     (( rc == 0 )) || return 1
 
-    local selected_line="$EB_SELECTED_LINE"
+    # The selected line is 'path|tags': keep the path only.
+    local selected_line="${EB_SELECTED_LINE%%|*}"
     if [[ -n "$selected_line" ]]; then
         open_evince "$selected_line"
     fi
@@ -10488,21 +10627,22 @@ np_pick_note_for_tag() {
 manage_notes() {
     while true; do
         local option
-        option=$(whiptail --title "Manage Notes" --cancel-button "Back" --menu "Choose what you want to do with your notes:" 23 70 14 \
+        option=$(whiptail --title "Manage Notes" --cancel-button "Back" --menu "Choose what you want to do with your notes:" 24 70 15 \
             "1" "Add Note" \
             "2" "Edit Note" \
             "3" "Print Note Using Printer" \
             "4" "Open Associated Asset" \
-            "5" "Add New Note Tag" \
-            "6" "Lookup Note Tag" \
-            "7" "Do Stuff by Tag" \
-            "8" "Dissociate Note Tag from Checklist" \
-            "9" "Associate URL to Note" \
-            "10" "Dissociate URL from Note" \
-	        "11" "Open URL from Note" \
-            "12" "Open an Asset From Global List" \
-            "13" "Delete Notes" \
-	        "14" "Delete Note Tag From Global List" 3>&1 1>&2 2>&3)
+            "5" "Add/Manage Assets" \
+            "6" "Add New Note Tag" \
+            "7" "Lookup Note Tag" \
+            "8" "Do Stuff by Tag" \
+            "9" "Dissociate Note Tag from Checklist" \
+            "10" "Associate URL to Note" \
+            "11" "Dissociate URL from Note" \
+	        "12" "Open URL from Note" \
+            "13" "Open an Asset From Global List" \
+            "14" "Delete Notes" \
+	        "15" "Delete Note Tag From Global List" 3>&1 1>&2 2>&3)
 
         # Exit the function if the user presses Esc or Cancel
         if [ $? -ne 0 ] || [ -z "$option" ]; then
@@ -10514,16 +10654,17 @@ manage_notes() {
             2) list_notes ;;
             3) print_notes ;;
             4) open_note_ebook_page ;;
-            5) add_note_tag_menu ;;
-            6) lookup_note_tags ;;
-            7) do_note_filter_by_tag ;;
-            8) dissociate_note_tag_from_checklist ;;
-            9) assoc_url_to_note ;;
-            10) dissoc_url_from_note ;;
-            11) open_url_assoc_to_note ;;
-            12) open_ebook_note_from_global_list ;;
-            13) delete_notes ;;
-    	    14) delete_global_tag_of_notes ;;
+            5) add_manage_note_assets ;;
+            6) add_note_tag_menu ;;
+            7) lookup_note_tags ;;
+            8) do_note_filter_by_tag ;;
+            9) dissociate_note_tag_from_checklist ;;
+            10) assoc_url_to_note ;;
+            11) dissoc_url_from_note ;;
+            12) open_url_assoc_to_note ;;
+            13) open_ebook_note_from_global_list ;;
+            14) delete_notes ;;
+    	    15) delete_global_tag_of_notes ;;
             *) return ;;
         esac
     done
@@ -17312,6 +17453,7 @@ open_note_ebook_page_from_project() {
         return 1
     fi
     IFS=';' read -r -a ebooks <<< "$ebooks_part"
+    asset_tags_load
 
     while :; do
         visible=()
@@ -17338,7 +17480,7 @@ open_note_ebook_page_from_project() {
         (( page > 1 )) && menu_items+=("__PREV_PAGE__" "<< Previous page")
         for (( k=start; k<end; k++ )); do
             i=${visible[k]}
-            menu_items+=("$i" "${ebooks[i]%%#*}")
+            menu_items+=("$i" "$(asset_menu_label "${ebooks[i]%%#*}")")
         done
         (( page < total_pages )) && menu_items+=("__NEXT_PAGE__" "Next page >>")
 
@@ -20388,6 +20530,7 @@ do_stuff_with_project_file() {
         note_menu_options+=("Create new note tag" "")
         note_menu_options+=("Create new linked note" "")
         note_menu_options+=("Open Asset" "")
+        note_menu_options+=("Add/manage assets" "")
         note_menu_options+=("Open URL" "")
         note_menu_options+=("Link note" "")
         note_menu_options+=("Unlink note" "")
@@ -20586,6 +20729,7 @@ do_stuff_with_project_file() {
         note_menu_options+=("Create new note tag" "")
         note_menu_options+=("Create new linked note" "")
         note_menu_options+=("Open Asset" "")
+        note_menu_options+=("Add/manage assets" "")
         note_menu_options+=("Open URL" "")
         note_menu_options+=("Link note" "")
         note_menu_options+=("Unlink note" "")
@@ -21440,6 +21584,7 @@ Tag you have chosen will be added to the selected notes." 10 60
             # Build ebook menu for the selected note.
             # ------------------------------------------------------------
 
+            asset_tags_load
             id=1
             ebook_items=()
             ebook_by_id=()
@@ -21470,7 +21615,7 @@ Tag you have chosen will be added to the selected notes." 10 60
                     ebook_by_id[$id]=$ebook
                     bookmarks_by_id[$id]=$bookmark_spec
 
-                    ebook_items+=("$id" "$ebook")
+                    ebook_items+=("$id" "$(asset_menu_label "$ebook")")
 
                     ((++id))
                 done
@@ -21495,7 +21640,7 @@ Tag you have chosen will be added to the selected notes." 10 60
                     --title "Open Asset - Choose Asset" \
                     --cancel-button "Back" \
                     --menu "Choose an asset to open with its configured viewer:" \
-                    22 100 14 \
+                    22 155 14 \
                     "${ebook_items[@]}" \
                     3>&1 1>&2 2>&3
             )
@@ -21872,6 +22017,10 @@ Leave the pattern non-empty; use * to match all titles." \
             mapfile -t filtered_linked_notes < <(get_current_filtered_linked_notes)
             open_ebook_filtered "${filtered_linked_notes[@]}"
             continue
+        elif [[ "$selected_note_tag" == "Add/manage assets" ]]; then
+            mapfile -t filtered_linked_notes < <(get_current_filtered_linked_notes)
+            manage_assets_of_linked_notes "${filtered_linked_notes[@]}"
+            continue
         fi
 
         #-- Helper fn's for 'Add tag to item' and 'Remove tag from item'
@@ -21890,18 +22039,19 @@ Leave the pattern non-empty; use * to match all titles." \
 
         # Action selection
         local action
-        action=$(whiptail --title "Linked Note - Choose Action" --menu "Note Action\nChoose what to do with the selected note:" 24 70 11 \
+        action=$(whiptail --title "Linked Note - Choose Action" --menu "Note Action\nChoose what to do with the selected note:" 25 70 12 \
             "1" "View Note" \
             "2" "Copy note content to clipboard" \
             "3" "Open assets linked to note" \
-            "4" "Edit Note" \
-            "5" "Open linked URL" \
-            "6" "Associate URL to note" \
-            "7" "Dissociate URL from note" \
-            "8" "Associate Note to Project" \
-            "9" "Print Note using Printer" \
-            "10" "Add tag to item" \
-            "11" "Remove tag from item" 3>&1 1>&2 2>&3)
+            "4" "Add/manage assets linked to note" \
+            "5" "Edit Note" \
+            "6" "Open linked URL" \
+            "7" "Associate URL to note" \
+            "8" "Dissociate URL from note" \
+            "9" "Associate Note to Project" \
+            "10" "Print Note using Printer" \
+            "11" "Add tag to item" \
+            "12" "Remove tag from item" 3>&1 1>&2 2>&3)
         [ $? -ne 0 ] && continue    # i want to return to list of linked note files so continue
 
         case "$action" in
@@ -21931,32 +22081,36 @@ Leave the pattern non-empty; use * to match all titles." \
                 ;;
             "4")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                edit_note "$note_path"
+                manage_note_assets "$note_path"
                 ;;
             "5")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                open_url_assoc_to_chosen_note
+                edit_note "$note_path"
                 ;;
             "6")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                assoc_url_to_chosen_note
+                open_url_assoc_to_chosen_note
                 ;;
             "7")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                dissoc_url_from_chosen_note
+                assoc_url_to_chosen_note
                 ;;
             "8")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                associate_chosen_note_to_project "$note_path"
+                dissoc_url_from_chosen_note
                 ;;
             "9")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                print_chosen_note "$note_path"
+                associate_chosen_note_to_project "$note_path"
                 ;;
             "10")
-                add_tag_to_item "$selected_note_line"
+                IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
+                print_chosen_note "$note_path"
                 ;;
             "11")
+                add_tag_to_item "$selected_note_line"
+                ;;
+            "12")
                 remove_tag_from_item "$selected_note_line"
                 ;;
         esac
@@ -25382,6 +25536,7 @@ do_stuff_shortlisted() {
         note_menu_options+=("Create new note tag" "")
         note_menu_options+=("Create new linked note" "")
         note_menu_options+=("Open Asset" "")
+        note_menu_options+=("Add/manage assets" "")
         note_menu_options+=("Open URL" "")
         note_menu_options+=("Link note" "")
         note_menu_options+=("Unlink note" "")
@@ -25580,6 +25735,7 @@ do_stuff_shortlisted() {
         note_menu_options+=("Create new note tag" "")
         note_menu_options+=("Create new linked note" "")
         note_menu_options+=("Open Asset" "")
+        note_menu_options+=("Add/manage assets" "")
         note_menu_options+=("Open URL" "")
         note_menu_options+=("Link note" "")
         note_menu_options+=("Unlink note" "")
@@ -26434,6 +26590,7 @@ Tag you have chosen will be added to the selected notes." 10 60
             # Build ebook menu for the selected note.
             # ------------------------------------------------------------
 
+            asset_tags_load
             id=1
             ebook_items=()
             ebook_by_id=()
@@ -26464,7 +26621,7 @@ Tag you have chosen will be added to the selected notes." 10 60
                     ebook_by_id[$id]=$ebook
                     bookmarks_by_id[$id]=$bookmark_spec
 
-                    ebook_items+=("$id" "$ebook")
+                    ebook_items+=("$id" "$(asset_menu_label "$ebook")")
 
                     ((++id))
                 done
@@ -26489,7 +26646,7 @@ Tag you have chosen will be added to the selected notes." 10 60
                     --title "Open Asset - Choose Asset" \
                     --cancel-button "Back" \
                     --menu "Choose an asset to open with its configured viewer:" \
-                    22 100 14 \
+                    22 155 14 \
                     "${ebook_items[@]}" \
                     3>&1 1>&2 2>&3
             )
@@ -26866,6 +27023,10 @@ Leave the pattern non-empty; use * to match all titles." \
             mapfile -t filtered_linked_notes < <(get_current_filtered_linked_notes)
             open_ebook_filtered "${filtered_linked_notes[@]}"
             continue
+        elif [[ "$selected_note_tag" == "Add/manage assets" ]]; then
+            mapfile -t filtered_linked_notes < <(get_current_filtered_linked_notes)
+            manage_assets_of_linked_notes "${filtered_linked_notes[@]}"
+            continue
         fi
 
         #-- Helper fn's for 'Add tag to item' and 'Remove tag from item'
@@ -26884,18 +27045,19 @@ Leave the pattern non-empty; use * to match all titles." \
 
         # Action selection
         local action
-        action=$(whiptail --title "Linked Note - Choose Action" --menu "Note Action\nChoose what to do with the selected note:" 24 70 11 \
+        action=$(whiptail --title "Linked Note - Choose Action" --menu "Note Action\nChoose what to do with the selected note:" 25 70 12 \
             "1" "View Note" \
             "2" "Copy note content to clipboard" \
             "3" "Open assets linked to note" \
-            "4" "Edit Note" \
-            "5" "Open linked URL" \
-            "6" "Associate URL to note" \
-            "7" "Dissociate URL from note" \
-            "8" "Associate Note to Project" \
-            "9" "Print Note using Printer" \
-            "10" "Add tag to item" \
-            "11" "Remove tag from item" 3>&1 1>&2 2>&3)
+            "4" "Add/manage assets linked to note" \
+            "5" "Edit Note" \
+            "6" "Open linked URL" \
+            "7" "Associate URL to note" \
+            "8" "Dissociate URL from note" \
+            "9" "Associate Note to Project" \
+            "10" "Print Note using Printer" \
+            "11" "Add tag to item" \
+            "12" "Remove tag from item" 3>&1 1>&2 2>&3)
         [ $? -ne 0 ] && continue    # i want to return to list of linked note files so continue
 
         case "$action" in
@@ -26925,32 +27087,36 @@ Leave the pattern non-empty; use * to match all titles." \
                 ;;
             "4")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                edit_note "$note_path"
+                manage_note_assets "$note_path"
                 ;;
             "5")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                open_url_assoc_to_chosen_note
+                edit_note "$note_path"
                 ;;
             "6")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                assoc_url_to_chosen_note
+                open_url_assoc_to_chosen_note
                 ;;
             "7")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                dissoc_url_from_chosen_note
+                assoc_url_to_chosen_note
                 ;;
             "8")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                associate_chosen_note_to_project "$note_path"
+                dissoc_url_from_chosen_note
                 ;;
             "9")
                 IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
-                print_chosen_note "$note_path"
+                associate_chosen_note_to_project "$note_path"
                 ;;
             "10")
-                add_tag_to_item "$selected_note_line"
+                IFS='|' read -r note_title note_path _ _ <<< "$selected_note_line"
+                print_chosen_note "$note_path"
                 ;;
             "11")
+                add_tag_to_item "$selected_note_line"
+                ;;
+            "12")
                 remove_tag_from_item "$selected_note_line"
                 ;;
         esac
