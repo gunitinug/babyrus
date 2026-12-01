@@ -4969,6 +4969,745 @@ remove_files_by_filepath() {
 }
 
 # Manage eBooks menu
+############################################################
+# Move Assets (Manage Assets -> Maintenance -> Move Assets)
+#
+# Moves registered asset files to another location of the file system and
+# refactors the three databases that store asset paths:
+#   - $EBOOKS_DB          path|tag1,tag2,...
+#   - $NOTES_EBOOKS_DB    path (one per line)
+#   - $NOTES_DB           4th field: path1#chapters;path2#chapters
+# The immediate directory of every asset is preserved:
+#   /path/to/some/_assets_/a.pdf  ->  <destination>/_assets_/a.pdf
+############################################################
+
+MV_RECURSIVE=0            # 1 = chosen source directories include their sub-directories
+declare -gA MV_SRC_SEL=() # chosen source directories (key: directory, value: 1)
+MV_DEST=""                # chosen destination directory
+MV_DEST_PICK=""           # result of move_assets_pick_destination()
+MV_SRC_TMP=""             # temp file: the db lines inside the chosen source directories
+
+# Same as ebooks_glob_filter() (stdin -> stdout) but with its own glob, so the
+# asset glob (EB_GLOB) is left alone. $1 = glob.
+move_assets_glob_filter() {
+    local saved="$EB_GLOB" rc
+    EB_GLOB="$1"
+    ebooks_glob_filter
+    rc=$?
+    EB_GLOB="$saved"
+    return $rc
+}
+
+# __APPLY_GLOB__ for directory lists. $1 = name of the variable holding the glob.
+move_assets_ask_glob() {
+    local -n _mv_glob="$1"
+    local g
+    g=$(whiptail --title "__APPLY_GLOB__" --inputbox \
+"Enter a glob to filter the directories by DIRECTORY PATH and DIRECTORY NAME (case insensitive).\n\
+* matches any characters (also across directories), ? matches one character.\n\
+The whole path or the directory name alone must match, e.g.  *schaum*  or  /books/*/math*\n\
+Empty input removes the glob filter." 14 "$EB_WIDTH" "$_mv_glob" 3>&1 1>&2 2>&3) || return 1
+    _mv_glob="$g"
+}
+
+# Succeeds when directory path $1 can be used as a destination: it exists, it is
+# writable and its path holds none of the characters the databases cannot store.
+move_assets_dest_valid() {
+    local d="$1"
+    if [[ ! -d "$d" ]]; then
+        whiptail --title "Invalid Destination" --msgbox "'$d' is not a directory." 9 100
+        return 1
+    fi
+    if [[ ! -w "$d" || ! -x "$d" ]]; then
+        whiptail --title "Invalid Destination" --msgbox "You have no permission to write into '$d'." 9 100
+        return 1
+    fi
+    case "$d" in
+        *'|'*|*,*|*'#'*|*:*|*';'*)
+            whiptail --title "Invalid Destination" --msgbox "The path of the destination directory must not contain any of these characters:  |  ,  #  :  ;\n\nThey cannot be stored in the BABYRUS databases.\n\n$d" 13 100
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Prints "directory<US>number of registered assets", one line per unique
+# directory of the registered asset files (sorted). The number counts the
+# assets directly inside the directory; with MV_RECURSIVE=1 it also counts the
+# assets in all of its sub-directories.
+move_assets_dirs_with_counts() {
+    MV_REC="$MV_RECURSIVE" awk -F'|' '
+    BEGIN { rec = (ENVIRON["MV_REC"] == "1") }
+    NF > 0 && $1 != "" {
+        p = $1
+        if (!sub(/\/[^\/]+$/, "", p)) next
+        if (p == "") p = "/"
+        c[p]++
+        if (rec && p != "/") {
+            q = p
+            while (sub(/\/[^\/]*$/, "", q)) {
+                if (q == "") { r["/"]++; break }
+                r[q]++
+            }
+        }
+    }
+    END { for (d in c) print d "\037" (c[d] + r[d]) }
+    ' "$EBOOKS_DB" | sort
+}
+
+# Rebuilds $MV_SRC_TMP: the db lines of the assets that live in the chosen
+# source directories (or below them when MV_RECURSIVE=1). With no source
+# directory chosen every registered asset is listed.
+move_assets_build_source() {
+    if (( ${#MV_SRC_SEL[@]} == 0 )); then
+        cat -- "$EBOOKS_DB" > "$MV_SRC_TMP"
+        return 0
+    fi
+    local list d
+    list=$(mktemp) || return 1
+    for d in "${!MV_SRC_SEL[@]}"; do printf '%s\n' "$d"; done > "$list"
+    MV_REC="$MV_RECURSIVE" awk -F'|' '
+    BEGIN { rec = (ENVIRON["MV_REC"] == "1") }
+    FILENAME == ARGV[1] { src[$0] = 1; next }
+    NF > 0 && $1 != "" {
+        p = $1
+        if (!sub(/\/[^\/]+$/, "", p)) next
+        if (p == "") p = "/"
+        if (p in src) { print; next }
+        if (rec) {
+            q = p
+            while (1) {
+                if (!sub(/\/[^\/]*$/, "", q)) break
+                if (q == "") { if ("/" in src) print; break }
+                if (q in src) { print; break }
+            }
+        }
+    }' "$list" "$EBOOKS_DB" > "$MV_SRC_TMP"
+    rm -f -- "$list"
+}
+
+# __SOURCE_DIRS__: paginated checklist of every unique directory of the
+# registered asset files. The ticked directories replace MV_SRC_SEL when the
+# user finishes with __DONE__. Returns 1 on Cancel / Esc (nothing changed).
+move_assets_pick_sources() {
+    local -a all_dirs=() shown=() items=() sel=() actions=()
+    local -A cnt=() ticked=() got=()
+    local line d t glob="" page=0 per_page="$EB_PAGE_SIZE"
+    local total pages start end i state result n_sel rec_txt cnt_sfx=""
+    (( MV_RECURSIVE == 1 )) && cnt_sfx=" incl. sub-directories"
+
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        d="${line%%$'\037'*}"
+        all_dirs+=("$d")
+        cnt["$d"]="${line#*$'\037'}"
+        [[ "${MV_SRC_SEL["$d"]:-0}" == "1" ]] && ticked["$d"]=1
+    done < <(move_assets_dirs_with_counts)
+
+    if (( ${#all_dirs[@]} == 0 )); then
+        whiptail --title "Attention" --msgbox "No directories found! Perhaps Assets db is empty." 10 60
+        return 1
+    fi
+
+    while true; do
+        mapfile -t shown < <(printf '%s\n' "${all_dirs[@]}" | move_assets_glob_filter "$glob" | grep -v '^$')
+        total=${#shown[@]}
+        pages=$(( (total + per_page - 1) / per_page ))
+        (( pages < 1 )) && pages=1
+        (( page >= pages )) && page=$(( pages - 1 ))
+        (( page < 0 )) && page=0
+        start=$(( page * per_page ))
+        end=$(( start + per_page ))
+        (( end > total )) && end=$total
+
+        (( MV_RECURSIVE == 1 )) && rec_txt="ON (sub-directories are included; counts include them; change it on the main screen)" || rec_txt="OFF (only the ticked directories; change it on the main screen)"
+
+        items=(
+            "__APPLY_GLOB__" "Filter directories by glob (path and name)${glob:+   [glob: $glob]}" "OFF"
+            "__RESET_GLOB__" "Reset glob filter" "OFF"
+            "__SELECT_ALL__" "Tick all directories matching the glob filter (all pages)" "OFF"
+            "__RESET_ALL__" "Untick all directories matching the glob filter (all pages)" "OFF"
+        )
+        (( page > 0 )) && items+=("__PREV_PAGE__" "Previous page" "OFF")
+        (( page < pages - 1 )) && items+=("__NEXT_PAGE__" "Next page" "OFF")
+        items+=("__DONE__" "Use the ticked directories as source directories" "OFF")
+
+        for (( i=start; i<end; i++ )); do
+            d="${shown[i]}"
+            state="OFF"
+            [[ "${ticked["$d"]:-0}" == "1" ]] && state="ON"
+            items+=("d$(( i + 1 ))" "$(eb_trunc_path "$d" "$EB_PATH_MAX")  (${cnt["$d"]} asset(s)${cnt_sfx})" "$state")
+        done
+
+        n_sel=0
+        for d in "${all_dirs[@]}"; do
+            [[ "${ticked["$d"]:-0}" == "1" ]] && (( n_sel++ ))
+        done
+
+        result=$(whiptail --title "Move Assets - Choose Source Directories" --cancel-button "Cancel" \
+            --checklist "Directories that hold registered assets (the number of assets directly inside is shown).\n\
+Page $(( page + 1 ))/${pages}  |  ${total}/${#all_dirs[@]} director(ies)  |  glob: ${glob:-(none)}  |  ticked: ${n_sel}\n\
+Recursion: ${rec_txt}\n\
+Tick directories with SPACE; tick ONE action item and press OK to run it." \
+            0 0 0 "${items[@]}" 3>&1 1>&2 2>&3) || return 1
+
+        result=${result//\"/}
+        read -r -a sel <<< "$result"
+        got=()
+        for t in "${sel[@]}"; do got["$t"]=1; done
+
+        # remember the ticks of the directories shown on this page
+        for (( i=start; i<end; i++ )); do
+            d="${shown[i]}"
+            if [[ -n "${got["d$(( i + 1 ))"]:-}" ]]; then ticked["$d"]=1; else ticked["$d"]=0; fi
+        done
+
+        actions=()
+        for t in "${sel[@]}"; do
+            [[ "$t" == __* ]] && actions+=("$t")
+        done
+        if (( ${#actions[@]} > 1 )); then
+            whiptail --title "Invalid Selection" --msgbox "Please tick only ONE action item at a time (filter, reset, page navigation or done)." 10 100
+            continue
+        fi
+        (( ${#actions[@]} == 0 )) && continue
+
+        case "${actions[0]}" in
+            __APPLY_GLOB__)    move_assets_ask_glob glob && page=0 ;;
+            __RESET_GLOB__)    glob=""; page=0 ;;
+            __SELECT_ALL__)    for d in "${shown[@]}"; do ticked["$d"]=1; done ;;
+            __RESET_ALL__)     for d in "${shown[@]}"; do ticked["$d"]=0; done ;;
+            __PREV_PAGE__)     (( page-- )) ;;
+            __NEXT_PAGE__)     (( page++ )) ;;
+            __DONE__)
+                MV_SRC_SEL=()
+                for d in "${all_dirs[@]}"; do
+                    [[ "${ticked["$d"]:-0}" == "1" ]] && MV_SRC_SEL["$d"]=1
+                done
+                return 0
+                ;;
+        esac
+    done
+}
+
+# __DESTINATION_DIR__: whiptail menu to walk the directory tree (same browser
+# logic as navigate()). SELECT picks the current directory. The result is left
+# in MV_DEST_PICK. Returns 1 on Back / Esc.
+move_assets_pick_destination() {
+    local cur="${MV_DEST:-${HOME:-/}}" page=0 glob=""
+    local -a all=() dirs=() shown=() menu=()
+    local total pages start end i choice h w lh name base_example
+
+    [[ -d "$cur" ]] || cur="${HOME:-/}"
+    [[ -d "$cur" ]] || cur="/"
+    MV_DEST_PICK=""
+
+    while true; do
+        mapfile -t -d $'\x1E' all < <(list_files "$cur" D)
+        dirs=()
+        for (( i=2; i<${#all[@]}; i+=2 )); do dirs+=("${all[i]}"); done
+        mapfile -t shown < <(printf '%s\n' "${dirs[@]}" | move_assets_glob_filter "$glob" | grep -v '^$')
+
+        total=${#shown[@]}
+        pages=$(( (total + EB_PAGE_SIZE - 1) / EB_PAGE_SIZE ))
+        (( pages < 1 )) && pages=1
+        (( page >= pages )) && page=$(( pages - 1 ))
+        (( page < 0 )) && page=0
+        start=$(( page * EB_PAGE_SIZE ))
+        end=$(( start + EB_PAGE_SIZE ))
+        (( end > total )) && end=$total
+
+        menu=(
+            "SELECT" "Use this directory as the destination"
+            ".." "up"
+            "__MAKE_DIR__" "Create a new directory here"
+            "__APPLY_GLOB__" "Filter sub-directories by glob (path and name)${glob:+   [glob: $glob]}"
+            "__RESET_GLOB__" "Reset glob filter"
+        )
+        (( page > 0 )) && menu+=("__PREV_PAGE__" "Previous page")
+        (( page < pages - 1 )) && menu+=("__NEXT_PAGE__" "Next page")
+        for (( i=start; i<end; i++ )); do
+            menu+=("${shown[i]}" "")
+        done
+
+        base_example="${cur%/}"
+        read -r h w lh <<< "$(eb_menu_dims)"
+        choice=$(whiptail --title "Move Assets - Choose Destination Directory" --cancel-button "Back" \
+            --menu "Current Directory: ${cur}\n\
+Assets are moved INTO the destination together with their immediate directory,\n\
+e.g.  /some/path/_assets_/a.pdf  ->  ${base_example}/_assets_/a.pdf\n\
+Page $(( page + 1 ))/${pages}  |  ${total} sub-director(ies)  |  glob: ${glob:-(none)}  |  destination now: ${MV_DEST:-(not chosen)}" \
+            "$h" "$w" "$lh" "${menu[@]}" 3>&1 1>&2 2>&3) || return 1
+
+        case "$choice" in
+            __PREV_PAGE__) (( page-- )); continue ;;
+            __NEXT_PAGE__) (( page++ )); continue ;;
+            __APPLY_GLOB__) move_assets_ask_glob glob && page=0; continue ;;
+            __RESET_GLOB__) glob=""; page=0; continue ;;
+            __MAKE_DIR__)
+                name=$(whiptail --title "__MAKE_DIR__" --inputbox "Name of the new directory to create inside:\n${cur}" 11 "$EB_WIDTH" "" 3>&1 1>&2 2>&3) || continue
+                case "$name" in
+                    ""|.|..|*/*|*'|'*|*,*|*'#'*|*:*|*';'*)
+                        whiptail --title "Invalid Name" --msgbox "The name must not be empty, '.' or '..', and must not contain any of these characters:  /  |  ,  #  :  ;" 10 100
+                        continue
+                        ;;
+                esac
+                if [[ -e "${cur%/}/$name" ]]; then
+                    whiptail --title "Invalid Name" --msgbox "'${cur%/}/$name' already exists." 9 100
+                    continue
+                fi
+                if mkdir -- "${cur%/}/$name" 2>/dev/null; then
+                    cur="${cur%/}/$name"; page=0; glob=""
+                else
+                    whiptail --title "Error" --msgbox "Could not create '${cur%/}/$name'." 9 100
+                fi
+                continue
+                ;;
+            SELECT)
+                move_assets_dest_valid "$cur" || continue
+                MV_DEST_PICK="$cur"
+                return 0
+                ;;
+            "..") cur="$(dirname -- "$cur")"; page=0; glob=""; continue ;;
+        esac
+
+        if [[ -d "$choice" ]]; then
+            cur="$choice"; page=0; glob=""
+        fi
+    done
+}
+
+# Rewrites the paths listed in map file $1 (lines "old<US>new") in the three
+# databases. Backups (*.backup) are written first; on any failure the original
+# databases are restored. Returns 1 when the databases could not be updated.
+move_assets_update_dbs() {
+    local map="$1"
+    local ndb="$NOTES_DB" nebdb="$NOTES_EBOOKS_DB"
+    [[ -f "$ndb" ]] || ndb=/dev/null
+    [[ -f "$nebdb" ]] || nebdb=/dev/null
+
+    local t_eb t_notes t_nebs
+    t_eb=$(mktemp) || return 1
+    t_notes=$(mktemp) || { rm -f -- "$t_eb"; return 1; }
+    t_nebs=$(mktemp) || { rm -f -- "$t_eb" "$t_notes"; return 1; }
+
+    # $EBOOKS_DB: path|tags  ->  the path is the first field.
+    awk '
+        BEGIN { FS = OFS = "|" }
+        FILENAME == ARGV[1] { split($0, m, "\037"); map[m[1]] = m[2]; next }
+        { if ($1 in map) $1 = map[$1]; print }
+    ' "$map" "$EBOOKS_DB" > "$t_eb" || { rm -f -- "$t_eb" "$t_notes" "$t_nebs"; return 1; }
+
+    # $NOTES_EBOOKS_DB: one path per line (kept sorted and unique).
+    awk '
+        FILENAME == ARGV[1] { split($0, m, "\037"); map[m[1]] = m[2]; next }
+        { if ($0 in map) print map[$0]; else print }
+    ' "$map" "$nebdb" > "$t_nebs" || { rm -f -- "$t_eb" "$t_notes" "$t_nebs"; return 1; }
+    sort -u "$t_nebs" -o "$t_nebs" || { rm -f -- "$t_eb" "$t_notes" "$t_nebs"; return 1; }
+
+    # $NOTES_DB: title|note_path|tags|path1#chapters;path2#chapters
+    awk '
+        BEGIN { FS = OFS = "|" }
+        FILENAME == ARGV[1] { split($0, m, "\037"); map[m[1]] = m[2]; next }
+        {
+            if (NF >= 4 && $4 != "") {
+                n = split($4, a, ";")
+                out = ""
+                changed = 0
+                for (i = 1; i <= n; i++) {
+                    if (a[i] == "") continue
+                    p = a[i]; rest = ""
+                    k = index(p, "#")
+                    if (k > 0) { rest = substr(p, k); p = substr(p, 1, k - 1) }
+                    if (p in map) { a[i] = map[p] rest; changed = 1 }
+                    out = out (out == "" ? "" : ";") a[i]
+                }
+                if (changed) $4 = out
+            }
+            print
+        }
+    ' "$map" "$ndb" > "$t_notes" || { rm -f -- "$t_eb" "$t_notes" "$t_nebs"; return 1; }
+
+    # Backups first: when one cannot be written nothing has been changed yet.
+    local bad=0
+    cp -- "$EBOOKS_DB" "${EBOOKS_DB}.backup" || bad=1
+    [[ "$ndb" != /dev/null ]] && { cp -- "$NOTES_DB" "${NOTES_DB}.backup" || bad=1; }
+    [[ "$nebdb" != /dev/null ]] && { cp -- "$NOTES_EBOOKS_DB" "${NOTES_EBOOKS_DB}.backup" || bad=1; }
+    if (( bad )); then
+        rm -f -- "$t_eb" "$t_notes" "$t_nebs"
+        return 1
+    fi
+
+    chmod --reference="$EBOOKS_DB" "$t_eb" 2>/dev/null
+    [[ "$ndb" != /dev/null ]] && chmod --reference="$ndb" "$t_notes" 2>/dev/null
+    [[ "$nebdb" != /dev/null ]] && chmod --reference="$nebdb" "$t_nebs" 2>/dev/null
+
+    local failed=0
+    mv -- "$t_eb" "$EBOOKS_DB" || failed=1
+    if (( failed == 0 )) && [[ "$nebdb" != /dev/null ]]; then
+        mv -- "$t_nebs" "$NOTES_EBOOKS_DB" || failed=1
+    fi
+    if (( failed == 0 )) && [[ "$ndb" != /dev/null ]]; then
+        mv -- "$t_notes" "$NOTES_DB" || failed=1
+    fi
+    rm -f -- "$t_eb" "$t_notes" "$t_nebs"
+
+    if (( failed )); then
+        cp -- "${EBOOKS_DB}.backup" "$EBOOKS_DB" 2>/dev/null
+        [[ "$nebdb" != /dev/null ]] && cp -- "${NOTES_EBOOKS_DB}.backup" "$NOTES_EBOOKS_DB" 2>/dev/null
+        [[ "$ndb" != /dev/null ]] && cp -- "${NOTES_DB}.backup" "$NOTES_DB" 2>/dev/null
+        return 1
+    fi
+    return 0
+}
+
+# $1: name of an array with the asset paths to move, $2: destination directory.
+# Plans every move, asks for confirmation, moves the files, then refactors the
+# databases (file moves are undone if that fails).
+# Returns 0 when assets were moved, 1 when nothing was moved.
+move_assets_execute() {
+    local -n _mv_sel="$1"
+    local dest="${2%/}"
+    local prefix="$dest"            # "" when the destination is "/"
+    [[ -z "$dest" ]] && dest="/"
+
+    local -a cand_old=() cand_new=() old_p=() new_p=() move_lines=() skip_lines=()
+    local -A reg_new=() seen_new=()
+    local p dir base fn tdir np i cand reg_list
+    local n_missing=0 n_same=0 n_conflict=0 n_noimm=0
+
+    # Pass 1: work out the target of every asset (immediate directory kept).
+    for p in "${_mv_sel[@]}"; do
+        dir="${p%/*}"
+        fn="${p##*/}"
+        base="${dir##*/}"
+        if [[ "$p" != /* || -z "$dir" || -z "$base" ]]; then
+            skip_lines+=("$(eb_trunc_path "$p" 100)  [no immediate directory to preserve]")
+            (( n_noimm++ ))
+            continue
+        fi
+        if [[ ! -f "$p" ]]; then
+            skip_lines+=("$(eb_trunc_path "$p" 100)  [file not found on disk - broken entry]")
+            (( n_missing++ ))
+            continue
+        fi
+        tdir="${prefix}/${base}"
+        np="${tdir}/${fn}"
+        if [[ "$np" == "$p" ]]; then
+            skip_lines+=("$(eb_trunc_path "$p" 100)  [already in the destination]")
+            (( n_same++ ))
+            continue
+        fi
+        cand_old+=("$p")
+        cand_new+=("$np")
+    done
+
+    # Which target paths are already registered?
+    if (( ${#cand_new[@]} > 0 )); then
+        cand=$(mktemp) || return 1
+        printf '%s\n' "${cand_new[@]}" > "$cand"
+        while IFS= read -r p; do
+            [[ -n "$p" ]] && reg_new["$p"]=1
+        done < <(awk -F'|' 'FILENAME == ARGV[1] { c[$0] = 1; next } ($1 in c) { print $1 }' "$cand" "$EBOOKS_DB")
+        rm -f -- "$cand"
+    fi
+
+    # Pass 2: never overwrite anything and never register a path twice.
+    for i in "${!cand_old[@]}"; do
+        p="${cand_old[i]}"
+        np="${cand_new[i]}"
+        if [[ -e "$np" || -L "$np" ]]; then
+            skip_lines+=("$(eb_trunc_path "$p" 100)  [target already exists: $(eb_trunc_path "$np" 60)]")
+            (( n_conflict++ ))
+        elif [[ -n "${reg_new["$np"]:-}" ]]; then
+            skip_lines+=("$(eb_trunc_path "$p" 100)  [target is already a registered asset]")
+            (( n_conflict++ ))
+        elif [[ -n "${seen_new["$np"]:-}" ]]; then
+            skip_lines+=("$(eb_trunc_path "$p" 100)  [two selected assets would get the same target path]")
+            (( n_conflict++ ))
+        else
+            seen_new["$np"]=1
+            old_p+=("$p")
+            new_p+=("$np")
+            move_lines+=("$(eb_trunc_path "$p" 70) -> $(eb_trunc_path "$np" 70)")
+        fi
+    done
+
+    local skip_msg=""
+    if (( ${#skip_lines[@]} > 0 )); then
+        skip_msg="\n\nSkipped ${#skip_lines[@]} asset(s) (missing: ${n_missing}, already in destination: ${n_same}, target conflicts: ${n_conflict}, no immediate directory: ${n_noimm}):\n$(ebooks_file_list_preview skip_lines raw)"
+    fi
+
+    if (( ${#old_p[@]} == 0 )); then
+        whiptail --scrolltext --title "Nothing To Move" --msgbox "None of the selected assets can be moved.${skip_msg}" 24 155
+        return 1
+    fi
+
+    # How many of the assets are referenced by notes?
+    local list n_notes=0
+    list=$(mktemp) || return 1
+    printf '%s\n' "${old_p[@]}" > "$list"
+    n_notes=$(ebooks_notes_blocked "$list" | grep -c .)
+    rm -f -- "$list"
+
+    local confirm="About to move ${#old_p[@]} asset(s) into:\n  ${dest}\n\nEach asset keeps its immediate directory. Assets that are not selected are left where they are; a source directory that ends up empty is removed.\n\n$(ebooks_file_list_preview move_lines raw)"
+    if (( n_notes > 0 )); then
+        confirm+="\n${n_notes} of these asset(s) are referenced by notes. The assets db (ebooks.db), the notes db (notes.db) and the notes assets db (notes-ebooks.db) are updated, so the notes keep their assets, chapters and pages."
+    else
+        confirm+="\nThe assets db (ebooks.db) is updated (and the notes databases if needed)."
+    fi
+    confirm+="$skip_msg"
+
+    if ! whiptail --scrolltext --title "Confirm Move" --yesno "$confirm" 28 155 \
+            --yes-button "Move" --no-button "Cancel"; then
+        return 1
+    fi
+
+    whiptail --title "Move Assets" --infobox "Moving ${#old_p[@]} asset(s)... please wait." 8 60
+
+    # Move the files, one by one. Existing files are never overwritten.
+    local -a done_old=() done_new=() created=() failed_lines=()
+    local o nw td
+    for i in "${!old_p[@]}"; do
+        o="${old_p[i]}"
+        nw="${new_p[i]}"
+        td="${nw%/*}"
+        if [[ ! -d "$td" ]]; then
+            mkdir -p -- "$td" 2>/dev/null && created+=("$td")
+        fi
+        if [[ -d "$td" && ! -e "$nw" ]] && mv -n -- "$o" "$nw" 2>/dev/null && [[ ! -e "$o" && -f "$nw" ]]; then
+            done_old+=("$o")
+            done_new+=("$nw")
+        else
+            failed_lines+=("$(eb_trunc_path "$o" 100)  [could not be moved]")
+        fi
+    done
+
+    if (( ${#done_old[@]} == 0 )); then
+        for td in "${created[@]}"; do rmdir -- "$td" 2>/dev/null; done
+        whiptail --scrolltext --title "Move Failed" --msgbox "No asset could be moved. Check the permissions of the source and destination directories.\n\n$(ebooks_file_list_preview failed_lines raw)" 20 155
+        return 1
+    fi
+
+    # Refactor the databases.
+    local map
+    map=$(mktemp) || map=""
+    if [[ -z "$map" ]]; then
+        for i in "${!done_old[@]}"; do mv -n -- "${done_new[i]}" "${done_old[i]}" 2>/dev/null; done
+        for td in "${created[@]}"; do rmdir -- "$td" 2>/dev/null; done
+        whiptail --title "Error" --msgbox "Error creating temporary file. Nothing was moved." 9 78
+        return 1
+    fi
+    for i in "${!done_old[@]}"; do
+        printf '%s\037%s\n' "${done_old[i]}" "${done_new[i]}"
+    done > "$map"
+
+    if ! move_assets_update_dbs "$map"; then
+        rm -f -- "$map"
+        for i in "${!done_old[@]}"; do mv -n -- "${done_new[i]}" "${done_old[i]}" 2>/dev/null; done
+        for td in "${created[@]}"; do rmdir -- "$td" 2>/dev/null; done
+        whiptail --title "Error" --msgbox "Failed to update the databases. The ${#done_old[@]} moved asset(s) were put back and the databases are unchanged." 10 100
+        return 1
+    fi
+    rm -f -- "$map"
+
+    # Remove source directories that were emptied by the move (never a
+    # non-empty one: rmdir refuses).
+    local n_rmdir=0 d
+    local -A src_seen=()
+    for o in "${done_old[@]}"; do
+        d="${o%/*}"
+        [[ -n "$d" && -z "${src_seen["$d"]:-}" ]] || continue
+        src_seen["$d"]=1
+        rmdir -- "$d" 2>/dev/null && (( n_rmdir++ ))
+    done
+
+    local -a done_lines=()
+    for i in "${!done_old[@]}"; do
+        done_lines+=("$(eb_trunc_path "${done_old[i]}" 70) -> $(eb_trunc_path "${done_new[i]}" 70)")
+    done
+    local report="Moved ${#done_old[@]} asset(s) into '${dest}':\n\n$(ebooks_file_list_preview done_lines raw)"
+    report+="\nDatabases updated: ebooks.db, notes-ebooks.db, notes.db (backups: *.backup)."
+    (( n_rmdir > 0 )) && report+="\nEmptied source director(ies) removed: ${n_rmdir}."
+    if (( ${#failed_lines[@]} > 0 )); then
+        report+="\n\n${#failed_lines[@]} asset(s) could not be moved and were left untouched:\n$(ebooks_file_list_preview failed_lines raw)"
+    fi
+    whiptail --scrolltext --title "Assets Moved" --msgbox "$report" 24 155
+    return 0
+}
+
+# Main working screen: a paginated checklist of the registered assets, with
+# source / destination / recursion / glob / tag filters and select-all actions.
+move_assets_checklist() {
+    local total pages start end i line path result t state shown
+    local n_sel n_src src_txt rec_txt prompt choice
+    local -a items sel actions chosen
+    local -A got
+
+    while true; do
+        ebooks_filter_apply
+        total=${#EB_FILTERED[@]}
+        pages=$(( (total + EB_PAGE_SIZE - 1) / EB_PAGE_SIZE ))
+        (( pages < 1 )) && pages=1
+        (( EB_PAGE >= pages )) && EB_PAGE=$(( pages - 1 ))
+        (( EB_PAGE < 0 )) && EB_PAGE=0
+        start=$(( EB_PAGE * EB_PAGE_SIZE ))
+        end=$(( start + EB_PAGE_SIZE ))
+        (( end > total )) && end=$total
+
+        n_src=${#MV_SRC_SEL[@]}
+        (( MV_RECURSIVE == 1 )) && rec_txt="ON" || rec_txt="OFF"
+        if (( n_src == 0 )); then
+            src_txt="(none chosen - all registered assets are listed)"
+        else
+            src_txt="${n_src} director(ies) chosen"
+        fi
+
+        # Only the ticked assets that pass the current filters are moved.
+        n_sel=0
+        for line in "${EB_FILTERED[@]}"; do
+            [[ "${EB_SEL["${line%%|*}"]:-0}" == "1" ]] && (( n_sel++ ))
+        done
+
+        ebooks_action_items check "$pages"
+        items=(
+            "__SOURCE_DIRS__" "Choose source directories (${n_src} chosen)" "OFF"
+            "__RESET_SOURCE_DIRS__" "Reset source directories (list all registered assets)" "OFF"
+            "__RECURSIVE__" "Select source directories recursively (include sub-directories)" "OFF"
+            "__NOT_RECURSIVE__" "Do not recurse (only the chosen source directories)" "OFF"
+            "__DESTINATION_DIR__" "Choose the destination directory" "OFF"
+            "__SELECT_ALL__" "Tick all assets matching the current filters (all pages, ${total})" "OFF"
+            "__RESET_ALL__" "Untick all assets matching the current filters (all pages)" "OFF"
+            "${EB_ACTION_ITEMS[@]}"
+            "__move__" "Move the ticked assets (${n_sel}) to the destination directory" "OFF"
+        )
+
+        for (( i=start; i<end; i++ )); do
+            line="${EB_FILTERED[i]}"
+            path="${line%%|*}"
+            shown="$(eb_trunc_path "$path" "$EB_PATH_MAX")"
+            state="OFF"
+            [[ "${EB_SEL["$path"]:-0}" == "1" ]] && state="ON"
+            items+=("f$(( i + 1 ))" "${shown} $(format_tags_short "${line#*|}")" "$state")
+        done
+
+        prompt="Choose the assets to move. Full asset paths and their tags are shown.\n\
+$(ebooks_list_status "$(( EB_PAGE + 1 ))" "$pages" "$total")  |  ticked: ${n_sel}\n\
+Sources: ${src_txt}  |  recursion: ${rec_txt}\n\
+Destination: ${MV_DEST:-(not chosen)}\n\
+Tick assets with SPACE; tick ONE action item and press OK to run it."
+
+        result=$(whiptail --title "Move Assets - Choose Assets to Move" --cancel-button "Cancel" \
+            --checklist "$prompt" 0 0 0 "${items[@]}" 3>&1 1>&2 2>&3) || return 1
+
+        result=${result//\"/}
+        read -r -a sel <<< "$result"
+        got=()
+        for t in "${sel[@]}"; do got["$t"]=1; done
+
+        # remember the ticks of the assets shown on this page
+        for (( i=start; i<end; i++ )); do
+            path="${EB_FILTERED[i]%%|*}"
+            if [[ -n "${got["f$(( i + 1 ))"]:-}" ]]; then EB_SEL["$path"]=1; else EB_SEL["$path"]=0; fi
+        done
+
+        actions=()
+        for t in "${sel[@]}"; do
+            [[ "$t" == __* ]] && actions+=("$t")
+        done
+        if (( ${#actions[@]} > 1 )); then
+            whiptail --title "Invalid Selection" --msgbox "Please tick only ONE action item at a time (filter, reset, source, destination, select, page navigation or __move__)." 10 100
+            continue
+        fi
+        (( ${#actions[@]} == 0 )) && continue
+
+        case "${actions[0]}" in
+            __SOURCE_DIRS__)
+                move_assets_pick_sources
+                move_assets_build_source
+                EB_PAGE=0
+                ;;
+            __RESET_SOURCE_DIRS__)
+                MV_SRC_SEL=()
+                move_assets_build_source
+                EB_PAGE=0
+                ;;
+            __RECURSIVE__)
+                MV_RECURSIVE=1
+                move_assets_build_source
+                EB_PAGE=0
+                ;;
+            __NOT_RECURSIVE__)
+                MV_RECURSIVE=0
+                move_assets_build_source
+                EB_PAGE=0
+                ;;
+            __DESTINATION_DIR__)
+                move_assets_pick_destination && MV_DEST="$MV_DEST_PICK"
+                ;;
+            __SELECT_ALL__)
+                for line in "${EB_FILTERED[@]}"; do EB_SEL["${line%%|*}"]=1; done
+                ;;
+            __RESET_ALL__)
+                for line in "${EB_FILTERED[@]}"; do EB_SEL["${line%%|*}"]=0; done
+                ;;
+            __move__)
+                chosen=()
+                for line in "${EB_FILTERED[@]}"; do
+                    path="${line%%|*}"
+                    [[ "${EB_SEL["$path"]:-0}" == "1" ]] && chosen+=("$path")
+                done
+                if (( ${#chosen[@]} == 0 )); then
+                    whiptail --title "Nothing Selected" --msgbox "No assets are ticked. Tick the assets to move (SPACE), or use __SELECT_ALL__." 9 100
+                    continue
+                fi
+                if [[ -z "$MV_DEST" ]]; then
+                    whiptail --title "No Destination" --msgbox "Choose the destination directory first (__DESTINATION_DIR__)." 9 100
+                    continue
+                fi
+                move_assets_dest_valid "$MV_DEST" || { MV_DEST=""; continue; }
+                move_assets_execute chosen "$MV_DEST" && return 0
+                ;;
+            *)
+                # __APPLY_GLOB__, __RESET_GLOB__, __FILTER_BY_TAG__,
+                # __RESET_FILTER__, __PREV_PAGE__, __NEXT_PAGE__
+                ebooks_do_action "${actions[0]}"
+                ;;
+        esac
+    done
+}
+
+move_assets() {
+    if [[ ! -f "$EBOOKS_DB" || ! -s "$EBOOKS_DB" ]]; then
+        whiptail --title "Attention" --msgbox "No assets found. Add at least one asset and try again." 8 60
+        return 1
+    fi
+
+    whiptail --title "Attention" --msgbox "This function physically MOVES registered asset files on your drive.\n\nChoose the source directories (or filter the list), tick the assets, choose a destination directory and run __move__. Each asset is moved into <destination>/<its immediate directory>/, e.g.  /path/to/some/_assets_/a.pdf  ->  /path/to/new/_assets_/a.pdf\n\nThe paths are updated in the assets db, the notes db and the notes assets db, so the notes keep working. Existing files are never overwritten." 16 100 >/dev/tty
+
+    MV_SRC_TMP=$(mktemp) || { whiptail --msgbox "Error creating temporary file." 8 40; return 1; }
+    MV_SRC_SEL=()
+    MV_RECURSIVE=0
+    MV_DEST=""
+
+    EB_SRC_FILE="$MV_SRC_TMP"
+    EB_NO_TAGS=0
+    ebooks_filter_reset
+    EB_PATH_MAX=110
+    EB_TAG_PICK=1
+    move_assets_build_source
+
+    local rc=0
+    move_assets_checklist || rc=$?
+
+    ebooks_filter_reset
+    EB_SRC_FILE=""
+    rm -f -- "$MV_SRC_TMP"
+    MV_SRC_TMP=""
+    MV_SRC_SEL=()
+    return $rc
+}
+
 show_ebooks_menu() {
     local SUBCHOICE FILE_OPTION TAG_OPTION SEARCH_OPTION OPEN_OPTION MAINTENANCE_OPTION
 
@@ -5062,11 +5801,13 @@ show_ebooks_menu() {
                 ;;
             "5")
                 # Maintenance submenu
-                MAINTENANCE_OPTION=$(whiptail --title "Maintenance" --cancel-button "Back" --menu "Choose a task from this group, then press OK. Back returns to the previous menu:" 15 50 1 \
-                    "1" "Find Remove Broken Entries" 3>&1 1>&2 2>&3)
+                MAINTENANCE_OPTION=$(whiptail --title "Maintenance" --cancel-button "Back" --menu "Choose a task from this group, then press OK. Back returns to the previous menu:" 15 50 2 \
+                    "1" "Find Remove Broken Entries" \
+                    "2" "Move Assets" 3>&1 1>&2 2>&3)
                 [ $? -ne 0 ] && continue
                 case "$MAINTENANCE_OPTION" in
                     "1") remove_broken_entries ;;
+                    "2") move_assets ;;
                     *) whiptail --msgbox "Invalid Option" 8 40 ;;
                 esac
                 ;;
@@ -29057,6 +29798,8 @@ Use the glob and tag filters together to narrow a large collection. A tag search
 4. Keep the library healthy
 
 Maintenance can find database entries whose files are no longer present. When you add files, names that cannot be registered (a "|" or a leading "-") are shown first and you are asked whether they may be renamed. Files are also tidied before being registered (characters such as , : # ; become "_" and meaningless ISBN/hash strings are removed). Renaming changes the actual filename on disk, and you are told whenever it happens.
+
+Move Assets (Maintenance) physically moves registered asset files to another place on your drive and keeps BABYRUS in step: the paths are updated in the assets database, the notes database and the notes assets database, so notes keep their assets, chapters and pages. Use __SOURCE_DIRS__ to choose one or more source directories (every directory that holds registered assets is listed); __RECURSIVE__ includes their sub-directories and __NOT_RECURSIVE__ turns that off. Use __DESTINATION_DIR__ to walk the directory tree and choose one destination directory. Filter the asset list with __APPLY_GLOB__ and __FILTER_BY_TAG__ (and their reset items), tick assets with SPACE or use __SELECT_ALL__ / __RESET_ALL__ for everything matching the current filters, then run __move__. Each asset keeps its immediate directory: /path/to/some/_assets_/a.pdf becomes <destination>/_assets_/a.pdf. Existing files are never overwritten (conflicting assets are skipped and listed), a source directory left empty by the move is removed, and the databases are backed up (*.backup) before they are rewritten.
 
 A useful first workflow is to register a small group of assets, assign a few meaningful tags, then practise finding and opening them from Search & Lookup and Open & Read.
 BABYRUS_HELP_EBOOKS
