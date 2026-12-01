@@ -10564,7 +10564,8 @@ babyrus_note_info_text() {
     local GS=$'\x1D' US=$'\x1F' RS=$'\x1E'
     local ebook_list="" url_list="" e line entry url url_title
     local eb_total=0 url_total=0
-    local -a eb_entries=() url_entries=()
+    local project_list="" ptitle ppath pnotes pn pr_total=0
+    local -a eb_entries=() url_entries=() pn_entries=()
 
     # At most 10 ebooks and 10 URLs are listed, followed by "(... N more)".
     if [[ -n "$note_ebooks" ]]; then
@@ -10600,9 +10601,27 @@ babyrus_note_info_text() {
         url_list="${url_list%$'\n'}"
     fi
 
-    printf 'Note path:\n%s\n\nNote title:\n%s\n\nTags:\n%s\n\nAssociated asset(s):\n%s\n\nAssociated URL(s):\n%s' \
+    # Projects whose note list (3rd field of $PROJECTS_DB: note paths separated
+    # by commas) contains this note. At most 10 are listed, then "(... N more)".
+    if [[ -f "$PROJECTS_DB" ]]; then
+        while IFS='|' read -r ptitle ppath pnotes || [[ -n "$ptitle$ppath" ]]; do
+            [[ -n "$ppath" ]] || continue
+            IFS=',' read -ra pn_entries <<< "$pnotes"
+            for pn in "${pn_entries[@]}"; do
+                if [[ "$pn" == "$note_path" ]]; then
+                    pr_total=$(( pr_total + 1 ))
+                    (( pr_total <= 10 )) && project_list+="${ptitle} - ${ppath}"$'\n'
+                    break
+                fi
+            done
+        done < "$PROJECTS_DB"
+        (( pr_total > 10 )) && project_list+="(... $(( pr_total - 10 )) more)"$'\n'
+        project_list="${project_list%$'\n'}"
+    fi
+
+    printf 'Note path:\n%s\n\nNote title:\n%s\n\nTags:\n%s\n\nAssociated asset(s):\n%s\n\nAssociated URL(s):\n%s\n\nLinked to project(s):\n%s' \
         "$note_path" "$note_title" "$note_tags" \
-        "${ebook_list:-(none)}" "${url_list:-(none)}"
+        "${ebook_list:-(none)}" "${url_list:-(none)}" "${project_list:-(none)}"
 }
 
 # Show the "Note Information" dialog (used by Lookup Note Tag and by the
