@@ -122,6 +122,7 @@ babyrus/
 ├── babyrus.sh
 ├── ebooks.db            # assets (+ ebooks.db.backup)
 ├── tags.db
+|── books-list.db
 ├── notes/               # note files + metadata/ (notes.db, notes-ebooks.db, notes-tags.db)
 ├── projects/            # project files + metadata/ (projects.db, shortlist files)
 └── urls/urls.db
