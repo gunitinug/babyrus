@@ -30047,7 +30047,7 @@ You are my friends if you do what I command.
 I no longer call you slaves, because a master doesn’t confide in his slaves.
 Now you are my friends,
 since I have told you everything the Father told me.
-† John 15:14-15"
+†John 15:14-15"
 
     whiptail --title "About BABYRUS" --msgbox "$msg" 26 84
 }
