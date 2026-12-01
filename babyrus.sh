@@ -29635,6 +29635,7 @@ show_projects_menu() {
 
 # Files and globs to include in the backup
 readonly BACKUP_ENTRIES=(
+  "books-list.db"
   "ebooks.db"
   "ebooks.db.backup"
   "ebooks.db.rename.log"
@@ -29670,6 +29671,16 @@ backup_db() {
     done
   done
   shopt -u nullglob
+
+  # Backup all created books too!
+  if [[ -f "$BOOKS_LIST" ]]; then
+      local line fn
+      while IFS= read -r line; do
+          [[ -n "$line" ]] || continue
+          fn="$(basename "$line")"
+          files+=("$fn")
+      done < "$BOOKS_LIST"
+  fi
 
   if (( ${#files[@]} == 0 )); then
     whiptail --title "Backup Database" --msgbox \
