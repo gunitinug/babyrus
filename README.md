@@ -50,6 +50,42 @@ The main menu offers: Manage Assets, Manage Notes, Manage Goals, Set Default App
 
 ---
 
+## First Run
+
+The first time you start Babyrus, it opens the **Set Default Apps** screen before anything else, so that your files, notes and URLs open in apps you actually have installed.
+
+1. A "First run" message appears. Press OK.
+2. Choose the app for each file type, the default editor, the URL browser and the PDF converter (the same settings as in [Configuration](#configuration)).
+3. Select **Save** and confirm with **Are you sure to proceed?**
+4. Babyrus writes your choices into its configuration block, keeps the previous script as `babyrus.sh.bak`, shows "Settings saved" and **exits**.
+
+Start Babyrus again to reach the main menu with your choices in effect.
+
+If you cancel out of the settings menu, or answer **No** at the confirmation, nothing is saved and Babyrus exits. The first-run screen then appears again on the next launch, until you save once.
+
+**How it works.** Babyrus decides whether this is a first run from a flag inside `babyrus.sh`:
+
+```bash
+#+++ FIRST RUN +++#
+FIRST_RUN=1
+#+++ FIRST RUN END +++#
+```
+
+| Value | Meaning |
+|---|---|
+| `FIRST_RUN=0` | First run pending: Babyrus opens Set Default Apps at startup. |
+| `FIRST_RUN=1` | Normal start: Babyrus goes straight to the main menu. |
+
+Saving the first-run settings switches the flag from `0` to `1` automatically, so you never need to edit it by hand.
+
+**Running first-run setup again.** Edit `babyrus.sh`, set `FIRST_RUN=0` and start Babyrus. To change your apps at any other time, just use **Main Menu → Set Default Apps**.
+
+**Good to know**
+- The flag lives in the script, not in your data directory. Each copy of `babyrus.sh` has its own first run, and replacing the script with a fresh download (or a `git pull` that overwrites it) can bring the first-run screen back.
+- Leave the `#+++ FIRST RUN +++#` and `#+++ FIRST RUN END +++#` lines in place. Babyrus finds the flag by these markers.
+
+---
+
 ## Dependencies
 
 Requires **Bash 4.4+**, plus:
@@ -101,7 +137,7 @@ All assets share one database (`ebooks.db`) and the same tagging, search and not
 
 ## Configuration
 
-Use **Main Menu → Set Default Apps** to choose the app for each file type, the default editor, the URL browser and the PDF converter (`pandoc` or `libreoffice`). Babyrus only accepts apps that are installed, and saves the previous script as `babyrus.sh.bak` before changing its configuration block.
+Use **Main Menu → Set Default Apps** to choose the app for each file type, the default editor, the URL browser and the PDF converter (`pandoc` or `libreoffice`). Babyrus only accepts apps that are installed, and saves the previous script as `babyrus.sh.bak` before changing its configuration block. The same screen opens automatically on your [first run](#first-run).
 
 ---
 
