@@ -439,7 +439,7 @@ enforce_touch_files
 declare -A EXTENSION_COMMANDS=(
     ["txt"]="geany"
     ["pdf"]="evince"
-    ["epub"]="okular"
+    ["epub"]="calibre"
     ["mobi"]="okular"
     ["azw3"]="okular"
     ["djvu"]="djview4"
@@ -932,8 +932,26 @@ navigate() {
     local current_path="$1"
     local page=0 total pages start end i h w lh selected selected_path
     local -a all dirs menu
+    local last_checked=""
 
     while true; do
+        # Every sub-directory (hidden ones too) is shown as a menu entry, and a
+        # newline in a folder name would break the list. The first time a folder
+        # is entered, the user is told that such names (the folder itself, the
+        # folders above it and its sub-folders) must be renamed in order to
+        # continue. Declining ends the browser without a selection.
+        # navigate runs inside $(...): the dialog is sent to the terminal (>&2).
+        if [[ "$current_path" != "$last_checked" ]]; then
+            EB_NL_LIST_SUBDIRS=1
+            if ! eb_require_no_newline_names "$current_path" -maxdepth 0 >&2; then
+                EB_NL_LIST_SUBDIRS=""
+                break
+            fi
+            EB_NL_LIST_SUBDIRS=""
+            current_path="$EB_NL_DIR"
+            last_checked="$current_path"
+        fi
+
         # list_files prints: ".." "up" then every sub-directory (pairs)
         mapfile -t -d $'\x1E' all < <(list_files "$current_path" "D")
         dirs=("${all[@]:2}")
@@ -2255,6 +2273,176 @@ eb_offer_rename_illegal() {
     (( ${#renamed[@]} > 0 ))
 }
 
+# A newline character in a file or folder name breaks the line based
+# databases and lists, so such names cannot be handled. Renames ONE file or
+# folder: every newline of its base name is removed. A _N suffix (before the
+# extension, for files) is added when the new name already exists, so nothing
+# is overwritten. Prints the new full path; fails when the rename is not
+# possible.
+eb_fix_newline_basename() {
+    local path="$1" dir base new_base target stem ext n
+    dir="${path%/*}"
+    base="${path##*/}"
+    new_base="${base//$'\n'/}"
+    [[ -n "$new_base" ]] || return 1
+    target="$dir/$new_base"
+    if [[ -e "$target" || -L "$target" ]]; then
+        if [[ ! -d "$path" && "$new_base" == *.* ]]; then
+            ext=".${new_base##*.}"
+            stem="${new_base%.*}"
+        else
+            ext=""
+            stem="$new_base"
+        fi
+        n=1
+        while [[ -e "$dir/${stem}_${n}${ext}" || -L "$dir/${stem}_${n}${ext}" ]]; do (( n++ )); done
+        target="$dir/${stem}_${n}${ext}"
+    fi
+    mv -n -- "$path" "$target" || return 1
+    [[ -e "$path" || -L "$path" ]] && return 1
+    printf '%s' "$target"
+}
+
+# Gate for File Management -> Add Files In Bulk / Register Asset / Register
+# Assets From Checklist. Call it BEFORE the list of files is built.
+# Usage: eb_require_no_newline_names DIR [FIND_ARGS...]
+#   FIND_ARGS: the depth options used to list DIR (-maxdepth 1, -mindepth 1...).
+#   EB_NL_LIST_SUBDIRS=1: the immediate sub-folders of DIR are listed too (the
+#   checklist shows them), so newlines in their names are removed as well.
+# Checked: the file names of the asset files in scope, every folder name on the
+# way to those files, and the folders of DIR's own path (DIR and the folders
+# above it). When one of them has a newline character in its name, the user is
+# told so, and told that babyrus must first remove every newline character
+# from those names in order to continue.
+# Returns 0 when there is nothing (left) to fix, 1 when the user declined or
+# something could not be renamed: the caller must then stop and not list any
+# file. On success EB_NL_DIR holds DIR's (possibly new) path: callers must
+# continue with it, because DIR itself or a folder above it may be renamed.
+eb_require_no_newline_names() {
+    local dir="$1"
+    shift
+    [[ "$dir" != "/" ]] && dir="${dir%/}"
+    local nl=$'\n' nl_mark='[NL]'
+    local f d p new best i
+    local -a nl_files=() nl_dirs=() shown_files=() shown_dirs=() failed=() rem=()
+    local -A seen=()
+    EB_NL_DIR="$dir"
+
+    # Folders of DIR's own path.
+    d="$dir"
+    while [[ -n "$d" && "$d" != "/" ]]; do
+        if [[ "${d##*/}" == *"$nl"* && -z "${seen[$d]:-}" ]]; then
+            seen[$d]=1
+            nl_dirs+=("$d")
+        fi
+        [[ "$d" == */* ]] || break
+        d="${d%/*}"
+    done
+
+    # Files whose path has a newline anywhere: collect the file names and the
+    # folders below DIR on the way to them.
+    while IFS= read -r -d '' f; do
+        d="${f%/*}"
+        while [[ "$d" != "$dir" && ${#d} -gt ${#dir} ]]; do
+            if [[ "${d##*/}" == *"$nl"* && -z "${seen[$d]:-}" ]]; then
+                seen[$d]=1
+                nl_dirs+=("$d")
+            fi
+            d="${d%/*}"
+        done
+        [[ "${f##*/}" == *"$nl"* ]] && nl_files+=("$f")
+    done < <(find "$dir" "$@" -type f -path $'*\n*' "${EB_EBOOK_FIND_EXT[@]}" -print0 2>/dev/null)
+
+    # Sub-folders that are listed as entries themselves.
+    if [[ -n "${EB_NL_LIST_SUBDIRS:-}" ]]; then
+        while IFS= read -r -d '' d; do
+            if [[ -z "${seen[$d]:-}" ]]; then
+                seen[$d]=1
+                nl_dirs+=("$d")
+            fi
+        done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d -name $'*\n*' -print0 2>/dev/null)
+    fi
+
+    (( ${#nl_dirs[@]} + ${#nl_files[@]} == 0 )) && return 0
+
+    for d in "${nl_dirs[@]}"; do
+        p="${d//$nl/$nl_mark}"
+        shown_dirs+=("$(eb_trunc_path "$p" 140)")
+    done
+    for f in "${nl_files[@]}"; do
+        p="${f##*/}"
+        shown_files+=("${p//$nl/$nl_mark}")
+    done
+
+    # Display order only (the [NL] markers make every entry a single line).
+    (( ${#shown_dirs[@]} > 0 )) && mapfile -t shown_dirs < <(printf '%s\n' "${shown_dirs[@]}" | sort)
+    (( ${#shown_files[@]} > 0 )) && mapfile -t shown_files < <(printf '%s\n' "${shown_files[@]}" | sort)
+
+    local msg="Newline characters were found in file or folder names (shown as ${nl_mark}):\n\n"
+    if (( ${#nl_dirs[@]} > 0 )); then
+        msg+="${#nl_dirs[@]} folder name(s):\n$(ebooks_file_list_preview shown_dirs raw)\n\n"
+    fi
+    if (( ${#nl_files[@]} > 0 )); then
+        msg+="${#nl_files[@]} file name(s):\n$(ebooks_file_list_preview shown_files raw)\n\n"
+    fi
+    msg+="babyrus cannot work with newline characters in file or folder names. To continue, babyrus must first remove all occurrences of newline characters from these names (only the names change; the files and their contents are kept).\n\nRemove them now and continue?"
+    whiptail --scrolltext --title "Newline Characters In Names" \
+        --yes-button "Remove & Continue" --no-button "Cancel" \
+        --yesno "$msg" 22 155 || return 1
+
+    # Folders first, deepest first: renaming a folder never changes the path of
+    # a folder that is above it. DIR is followed when it, or a folder above it,
+    # is renamed.
+    rem=("${nl_dirs[@]}")
+    while (( ${#rem[@]} > 0 )); do
+        best=-1
+        for i in "${!rem[@]}"; do
+            if (( best < 0 || ${#rem[i]} > ${#rem[best]} )); then best=$i; fi
+        done
+        p="${rem[best]}"
+        unset 'rem[best]'
+        rem=("${rem[@]}")
+        if new=$(eb_fix_newline_basename "$p"); then
+            if [[ "$dir" == "$p" ]]; then
+                dir="$new"
+            elif [[ "$dir" == "$p/"* ]]; then
+                dir="${new}${dir#"$p"}"
+            fi
+        else
+            p="${p//$nl/$nl_mark}"
+            failed+=("$(eb_trunc_path "$p" 140)")
+        fi
+    done
+    EB_NL_DIR="$dir"
+    if (( ${#failed[@]} > 0 )); then
+        local fail_msg="${#failed[@]} folder(s) could not be renamed:\n\n"
+        fail_msg+="$(ebooks_file_list_preview failed raw)"
+        fail_msg+="\n\nbabyrus cannot continue while newline characters remain in file or folder names."
+        whiptail --scrolltext --title "Error" --msgbox "$fail_msg" 20 155
+        return 1
+    fi
+
+    # Files: list them again, their paths may have changed with the folders.
+    nl_files=()
+    while IFS= read -r -d '' f; do
+        [[ "${f##*/}" == *"$nl"* ]] && nl_files+=("$f")
+    done < <(find "$dir" "$@" -type f -path $'*\n*' "${EB_EBOOK_FIND_EXT[@]}" -print0 2>/dev/null)
+    for f in "${nl_files[@]}"; do
+        if ! new=$(eb_fix_newline_basename "$f"); then
+            p="${f##*/}"
+            failed+=("${p//$nl/$nl_mark}")
+        fi
+    done
+    if (( ${#failed[@]} > 0 )); then
+        local fail_msg="${#failed[@]} file(s) could not be renamed:\n\n"
+        fail_msg+="$(ebooks_file_list_preview failed raw)"
+        fail_msg+="\n\nbabyrus cannot continue while newline characters remain in file or folder names."
+        whiptail --scrolltext --title "Error" --msgbox "$fail_msg" 20 155
+        return 1
+    fi
+    return 0
+}
+
 # Name clean-up applied to a file BEFORE it is added to $EBOOKS_DB:
 #   1. characters illegal in Manage Notes operations ( , : # ; | ) -> _
 #      and every leading '-' -> _
@@ -2385,6 +2573,13 @@ register_ebook() {
     while true; do
         depth=(-maxdepth 1)
         (( EB_RECURSIVE == 1 )) && depth=()
+
+        # Newline characters in file or folder names must be removed before anything is listed.
+        if ! eb_require_no_newline_names "$search_path" "${depth[@]}"; then
+            rc=4
+            break
+        fi
+        search_path="$EB_NL_DIR"
 
         eb_collect_illegal_files illegal_found < <(find "$search_path" "${depth[@]}" -type f "${EB_EBOOK_FIND_EXT[@]}" -print0)
         eb_illegal_drop_offered illegal_found illegal_offered
@@ -3284,6 +3479,13 @@ It involves the following steps:\n\
     while true; do
         depth=()
         (( EB_RECURSIVE == 1 )) || depth=(-maxdepth 1)
+
+        # Newline characters in file or folder names must be removed before anything is listed.
+        if ! eb_require_no_newline_names "$selected_dir" "${depth[@]}"; then
+            rc=4
+            break
+        fi
+        selected_dir="$EB_NL_DIR"
 
         eb_collect_illegal_files illegal_found < <(find "$selected_dir" "${depth[@]}" -type f "${EB_EBOOK_FIND_EXT[@]}" ! -path $'*\n*' -print0 2>/dev/null)
         eb_illegal_drop_offered illegal_found illegal_offered
@@ -4221,6 +4423,16 @@ add_ebooks_from_checklist() {
         (( recursive == 1 )) && ci_depth=()
         if [[ -z "${rename_asked["$current_dir:$recursive"]:-}" ]]; then
             rename_asked["$current_dir:$recursive"]=1
+            # Newline characters in file or folder names must be removed before anything is listed.
+            # The checklist also lists the sub-folders themselves as [DIR] entries.
+            EB_NL_LIST_SUBDIRS=1
+            if ! eb_require_no_newline_names "$current_dir" "${ci_depth[@]}" -mindepth 1; then
+                EB_NL_LIST_SUBDIRS=""
+                ebooks_filter_reset
+                return 1
+            fi
+            EB_NL_LIST_SUBDIRS=""
+            current_dir="$EB_NL_DIR"
             eb_collect_illegal_files illegal_found < <(find "$current_dir" "${ci_depth[@]}" -mindepth 1 -type f "${EB_EBOOK_FIND_EXT[@]}" -print0)
             eb_illegal_drop_offered illegal_found illegal_offered
             eb_offer_rename_illegal illegal_found
@@ -29811,7 +30023,7 @@ BABYRUS builds a searchable index of asset files that are already stored on your
 
 1. Build your library
 
-Use File Management to register one asset, register a selection from a checklist, or add matching files in bulk. Bulk registration is useful when you have a folder of books to import. You can use a glob pattern to narrow the files being considered. The * wildcard matches any sequence of characters and ? matches one character. In the file lists of Add Files In Bulk, Register Asset and Register Assets From Checklist, __RECURSE__ lists the files of sub-directories as well and __NON_RECURSE__ turns that off (only the selected directory is listed). Add Files In Bulk, Register Asset and Register Assets From Checklist all start with recursion on. Filters and selections are kept when you switch. Register Asset and Register Assets From Checklist only list files with the extensions of the three kinds of assets: ebooks (.txt, .pdf, .epub, .mobi, .azw3, .djvu, .djv and .xopp), audio (.mp3, .flac, .wav, .ogg, .oga, .opus, .m4a, .aac, .wma, .aiff, .aif, .ape, .mka) and video (.mp4, .mkv, .avi, .webm, .mov, .wmv, .flv, .m4v, .mpg, .mpeg, .ogv, .3gp).
+Use File Management to register one asset, register a selection from a checklist, or add matching files in bulk. Before Add Files In Bulk, Register Asset or Register Assets From Checklist lists any files, BABYRUS checks the file and folder names: if any file or folder name contains a newline character, you are told so and BABYRUS must first remove all newline characters from those names (only the names change) before it can continue; choosing Cancel returns you to the menu. The folder browser of Add Files In Bulk and Register Asset does the same for the folders it shows. Bulk registration is useful when you have a folder of books to import. You can use a glob pattern to narrow the files being considered. The * wildcard matches any sequence of characters and ? matches one character. In the file lists of Add Files In Bulk, Register Asset and Register Assets From Checklist, __RECURSE__ lists the files of sub-directories as well and __NON_RECURSE__ turns that off (only the selected directory is listed). Add Files In Bulk, Register Asset and Register Assets From Checklist all start with recursion on. Filters and selections are kept when you switch. Register Asset and Register Assets From Checklist only list files with the extensions of the three kinds of assets: ebooks (.txt, .pdf, .epub, .mobi, .azw3, .djvu, .djv and .xopp), audio (.mp3, .flac, .wav, .ogg, .oga, .opus, .m4a, .aac, .wma, .aiff, .aif, .ape, .mka) and video (.mp4, .mkv, .avi, .webm, .mov, .wmv, .flv, .m4v, .mpg, .mpeg, .ogv, .3gp).
 
 The removal options work at different scales: remove one registered entry, choose several from a checklist, remove matching entries in bulk, or work within a selected file path. These File Management removal actions remove registrations from the BABYRUS database; they do not delete the original asset files from your drive. An asset that is associated with a note cannot be removed, unless it is a broken entry (the file no longer exists on your drive). Broken entries can always be removed; they are then also removed from the notes database and the notes assets database, so the notes lose their association with them (the note files themselves are kept). The confirmation dialog lists the affected files.
 
