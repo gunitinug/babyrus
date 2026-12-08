@@ -8286,7 +8286,7 @@ notes_open_asset_from_line() {
             bookmark_id=1
 
             local -a bookmark_items=()
-            local -A page_by_id=()
+            local -A page_by_id=() label_by_id=() raw_by_id=() plabel_by_id=()
 
             if [[ -n $bookmark_spec ]]; then
                 local -a bookmarks=()
@@ -8298,6 +8298,7 @@ notes_open_asset_from_line() {
 
                     label=${bookmark%%:*}
                     page=${bookmark#*:}
+                    local page_raw=$page   # as saved, e.g. 10-20 or 1:00-2:00
 
                     if [[ $(asset_kind "$ebook") == book ]]; then
                         # A chapter can be a page range (Intro:1-10): open at its start.
@@ -8313,6 +8314,9 @@ notes_open_asset_from_line() {
                     fi
 
                     page_by_id[$bookmark_id]=$page
+                    label_by_id[$bookmark_id]=$label
+                    raw_by_id[$bookmark_id]=$page_raw
+                    plabel_by_id[$bookmark_id]=$page_label
 
                     bookmark_items+=(
                         "$bookmark_id"
@@ -8332,18 +8336,57 @@ notes_open_asset_from_line() {
             # Select bookmark.
             # ----------------------------------------------------
 
-            bookmark_selection=$(
-                whiptail \
-                    --title "Open Asset - Choose Bookmark" \
-                    --cancel-button "Back" \
-                    --menu "Choose a bookmark:" \
-                    22 90 14 \
-                    "${bookmark_items[@]}" \
-                    3>&1 1>&2 2>&3
-            )
-            bookmark_status=$?
+            # __APPLY_GLOB__ narrows the list down by bookmark label, page or time (case
+            # insensitive); __RESET_GLOB__ clears it.
+            local bm_glob="" bm_new_glob bm_i bm_total
+            local -a bm_menu=()
 
-            ((bookmark_status != 0)) && return "$bookmark_status"
+            while true; do
+                bm_menu=(
+                    "__APPLY_GLOB__" "Apply glob (matches bookmark label, page or time)"
+                    "__RESET_GLOB__" "Reset glob"
+                )
+                bm_total=0
+                for ((bm_i = 1; bm_i < bookmark_id; bm_i++)); do
+                    # The glob can match the label ("chapter*"), the page or time
+                    # as saved ("50", "1:00*"), its description ("page 50",
+                    # "at 1:02:15") or the whole entry as listed.
+                    if [[ -z $bm_glob ]] \
+                        || goals_glob_matches "${label_by_id[$bm_i]}" "$bm_glob" \
+                        || goals_glob_matches "${raw_by_id[$bm_i]}" "$bm_glob" \
+                        || goals_glob_matches "${plabel_by_id[$bm_i]}" "$bm_glob" \
+                        || goals_glob_matches "${bookmark_items[2*(bm_i-1)+1]}" "$bm_glob"; then
+                        bm_menu+=("$bm_i" "${bookmark_items[2*(bm_i-1)+1]}")
+                        ((++bm_total))
+                    fi
+                done
+
+                bookmark_selection=$(
+                    whiptail \
+                        --title "Open Asset - Choose Bookmark" \
+                        --cancel-button "Back" \
+                        --menu "Choose a bookmark:\nBookmark glob: ${bm_glob:-none}  |  ${bm_total} bookmark(s) shown" \
+                        22 90 14 \
+                        "${bm_menu[@]}" \
+                        3>&1 1>&2 2>&3
+                )
+                bookmark_status=$?
+
+                ((bookmark_status != 0)) && return "$bookmark_status"
+
+                case $bookmark_selection in
+                    __APPLY_GLOB__)
+                        if bm_new_glob=$(whiptail --title "Apply Bookmark Glob" --inputbox \
+                            "Enter a case-insensitive glob to match the bookmark label, page or time (e.g. chapter*, 50, *1:00*). Use * and ? as wildcards; leave empty to show all bookmarks." \
+                            11 90 "$bm_glob" 3>&1 1>&2 2>&3); then
+                            bm_glob=$bm_new_glob
+                        fi
+                        continue
+                        ;;
+                    __RESET_GLOB__) bm_glob=""; continue ;;
+                esac
+                break
+            done
 
             page=${page_by_id[$bookmark_selection]-}
             [[ -n $page ]] || return 1
