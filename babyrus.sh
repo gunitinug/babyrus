@@ -479,7 +479,7 @@ declare -A VIEWER_COMMANDS=(
 
     # EPUB/MOBI/AZW3 viewers
     ["calibre"]="ebook-viewer --open-at"   
-    ["foliate"]="foliate --chapter"
+    ["foliate"]="foliate"   # no page option: ebook_open_at opens it at the last page read
     ["bookworm"]="bookworm"
     ["thorium-reader"]="thorium"
 
@@ -7978,86 +7978,6 @@ get_notes() {
     echo "${lines[$selected_index]}"
 }
 
-get_ebooks() {
-    local selected_line="$1"
-    [[ -z "$selected_line" ]] && { echo ""; return 1; }
-
-    local ebooks_part=$(cut -d'|' -f4 <<< "$selected_line")
-    [[ -z "$ebooks_part" ]] && { whiptail --msgbox "No assets associated with the note." 8 50 >/dev/tty;  return 1; }
-
-    IFS=';' read -ra ebooks <<< "$ebooks_part"
-    [[ ${#ebooks[@]} -eq 0 ]] && { whiptail --msgbox "No assets associated with the note." 8 50 >/dev/tty; return 1; }
-
-    local ebook_options=()
-    asset_tags_load
-    for i in "${!ebooks[@]}"; do
-        local ebook_path=$(cut -d'#' -f1 <<< "${ebooks[$i]}")
-
-        # Menu options: truncated path followed by the asset tags.
-        ebook_options+=("$((i+1))" "$(asset_menu_label "$ebook_path")")
-    done
-
-    local selected_ebook_tag
-    selected_ebook_tag=$(whiptail --title "Open Asset - Choose Asset" --menu "Choose the asset associated with this note to open:" 20 155 10 "${ebook_options[@]}" 3>&1 1>&2 2>&3 </dev/tty >/dev/tty)
-    [[ $? -ne 0 ]] && { echo ""; return 1; }
-
-    local ebook_index=$((selected_ebook_tag - 1))
-    [[ $ebook_index -lt 0 || $ebook_index -ge ${#ebooks[@]} ]] && { echo ""; return 1; }
-
-    echo "${ebooks[$ebook_index]}"
-}
-
-get_chapters() {
-    local selected_ebook="$1"
-    [[ -z "$selected_ebook" ]] && { echo ""; return 1; }
-
-    local chapters_part=$(cut -d'#' -f2 <<< "$selected_ebook")
-    #[[ -z "$chapters_part" ]] && { whiptail --msgbox "No chapters associated with the ebook." 20 80; echo ""; return 1; }
-
-    IFS=',' read -ra chapters <<< "$chapters_part"
-    #[[ ${#chapters[@]} -eq 0 ]] && { whiptail --msgbox "No chapters associated with the ebook." 20 80; echo ""; return 1; }
-
-    local chapter_options=()
-
-    # Open with no bookmark
-    chapter_options+=(">> Just open" "")
-
-    for i in "${!chapters[@]}"; do
-        chapter_options+=("$((i+1))" "${chapters[$i]}")
-    done
-
-    local selected_chapter_tag
-    local chap_noun="chapter" chap_title="Chapter"
-    if [[ "$(asset_kind "${selected_ebook%%#*}")" != "book" ]]; then
-        chap_noun="bookmark"; chap_title="Bookmark"
-    fi
-    selected_chapter_tag=$(whiptail --title "Open Asset - Choose ${chap_title}" --menu "Choose the ${chap_noun} to open the asset at:" 20 80 10 "${chapter_options[@]}" 3>&1 1>&2 2>&3)
-    [[ $? -ne 0 ]] && { echo ""; return 1; }
-
-    if [[ "$selected_chapter_tag" == ">> Just open" ]]; then
-        echo ">> Just open"
-        return
-    fi
-
-    local chapter_index=$((selected_chapter_tag - 1))
-    [[ $chapter_index -lt 0 || $chapter_index -ge ${#chapters[@]} ]] && { echo ""; return 1; }
-
-    echo "${chapters[$chapter_index]}"
-}
-
-extract_page() {
-    local chapter_entry="$1"
-    [[ -z "$chapter_entry" ]] && { echo ""; return 1; }
-
-    local page_part="${chapter_entry#*:}"
-    page_part="${page_part%%-*}"
-    [[ -z "$page_part" ]] && { whiptail --msgbox "Invalid chapter format." 20 80; echo ""; return 1; }
-    # A page number (ebooks) or a time position such as 4:30 (audio/video).
-    [[ "$page_part" =~ ^[0-9]+$ ]] || babyrus_valid_time "$page_part" || { whiptail --msgbox "Invalid page number or time: $page_part" 20 80; echo ""; return 1; }
-
-    echo "$page_part"
-}
-
 open_evince() {
     local selected_ebook="$1"
     local page="$2"
@@ -8171,6 +8091,13 @@ ebook_open_at() {
             ;;
     esac
 
+    # Foliate cannot jump to a page. Tell the user and open the file without a
+    # page instead: Foliate then resumes at the last page the user was on.
+    if [[ -n "$page" && "${viewer##*/}" == "foliate" ]]; then
+        whiptail --title "Attention" --msgbox "Foliate doesn't support jumping to a page.\n\nOpening $(basename "$file") at the last page you were on instead." 11 78 >/dev/tty
+        page=""
+    fi
+
     if [[ -z "$page" ]]; then
         cmd=("$viewer" "$file")
     else
@@ -8188,34 +8115,244 @@ ebook_open_at() {
     disown 2>/dev/null || true
 }
 
-handle_no_chapters() {
-    local selected_ebook="$1"
-    local choice exit_status    
+# Shared part of the open-asset workflows of Manage Notes. It takes a NOTES_DB
+# line (title|note path|tags|assets) and shows the same screens as Open Asset
+# in Manage Goals: Choose Asset (50 per page) -> Choose How to Open (Just open
+# / Browse bookmarks) -> Choose Bookmark.
+notes_open_asset_from_line() {
+    local selected_line="$1"
+    [[ -n $selected_line ]] || return 1
 
-    # Display whiptail menu and capture both output and exit status
-    choice=$(whiptail --title "Open Asset" \
-                     --menu "What would you like to do?" \
-                     15 60 4 \
-                     "Open" "Open the asset" \
-                     "Return" "Return without opening" \
-                     3>&1 1>&2 2>&3)
-    exit_status=$?
+    local ebooks_part entry ebook bookmark_spec id status action
+    local selected_ebook
+    local -a ebook_records=() ebook_items=()
+    local -A ebook_by_id=() bookmarks_by_id=()
 
-    # Handle user selection
-    case $exit_status in
-        0)
-            case "$choice" in
-                "Open")
-                    open_evince "$selected_ebook"
-                    ;;
-                "Return")
-                    return
-                    ;;
-            esac
+    # NOTES_DB format: note title|note path|tag1,tag2|asset information
+    IFS='|' read -r _ _ _ ebooks_part <<< "$selected_line"
+
+    # ------------------------------------------------------------
+    # Build asset menu for the selected note.
+    # ------------------------------------------------------------
+
+    asset_tags_load
+    id=1
+
+    # Asset records are separated by semicolons:
+    # /book/one.pdf#bookmark:10,other:20;/book/two.pdf#
+    IFS=';' read -r -a ebook_records <<< "$ebooks_part"
+
+    for entry in "${ebook_records[@]}"; do
+        [[ -n $entry ]] || continue
+
+        # Separate asset path from bookmark list.
+        if [[ $entry == *'#'* ]]; then
+            ebook=${entry%%#*}
+            bookmark_spec=${entry#*#}
+        else
+            ebook=$entry
+            bookmark_spec=""
+        fi
+
+        [[ -n $ebook ]] || continue
+
+        ebook_by_id[$id]=$ebook
+        bookmarks_by_id[$id]=$bookmark_spec
+
+        ebook_items+=("$id" "$(asset_menu_label "$ebook")")
+
+        ((++id))
+    done
+
+    if ((${#ebook_items[@]} == 0)); then
+        whiptail --msgbox "No asset files were found for the selected note." 10 65
+        return 1
+    fi
+
+    # ------------------------------------------------------------
+    # Select asset.
+    # ------------------------------------------------------------
+
+    # Paginated: 50 assets per page. __APPLY_GLOB__ narrows the list down by
+    # asset file path or file name (case insensitive); __RESET_GLOB__ clears it.
+    local asset_glob="" new_glob vid
+    local asset_page=0
+    local asset_per_page=50
+    local asset_total asset_pages asset_start asset_end asset_i
+    local -a asset_menu=() visible_ids=()
+
+    while true; do
+        visible_ids=()
+        for ((asset_i = 1; asset_i < id; asset_i++)); do
+            ebook=${ebook_by_id[$asset_i]}
+            if [[ -z $asset_glob ]] \
+                || goals_glob_matches "$ebook" "$asset_glob" \
+                || goals_glob_matches "${ebook##*/}" "$asset_glob"; then
+                visible_ids+=("$asset_i")
+            fi
+        done
+
+        asset_total=${#visible_ids[@]}
+        asset_pages=$(( (asset_total + asset_per_page - 1) / asset_per_page ))
+        ((asset_pages < 1)) && asset_pages=1
+
+        ((asset_page >= asset_pages)) && asset_page=$((asset_pages - 1))
+        ((asset_page < 0)) && asset_page=0
+
+        asset_start=$(( asset_page * asset_per_page ))
+        asset_end=$(( asset_start + asset_per_page ))
+        ((asset_end > asset_total)) && asset_end=$asset_total
+
+        asset_menu=(
+            "__APPLY_GLOB__" "Apply glob (matches asset file path or file name)"
+            "__RESET_GLOB__" "Reset glob"
+        )
+        ((asset_page > 0)) && asset_menu+=("__PREV_PAGE__" "Previous page")
+        ((asset_page < asset_pages - 1)) && asset_menu+=("__NEXT_PAGE__" "Next page")
+        for ((asset_i = asset_start; asset_i < asset_end; asset_i++)); do
+            vid=${visible_ids[asset_i]}
+            asset_menu+=("$vid" "${ebook_items[2*(vid-1)+1]}")
+        done
+
+        selected_ebook=$(
+            whiptail \
+                --title "Open Asset - Choose Asset" \
+                --cancel-button "Back" \
+                --menu "Choose an asset to open with its configured viewer:\nPage $((asset_page + 1))/${asset_pages}  |  ${asset_total} asset(s) shown\nFile path/name glob: ${asset_glob:-none}" \
+                22 155 14 \
+                "${asset_menu[@]}" \
+                3>&1 1>&2 2>&3
+        )
+        status=$?
+
+        ((status != 0)) && return "$status"
+
+        case $selected_ebook in
+            __APPLY_GLOB__)
+                if new_glob=$(whiptail --title "Apply Asset Glob" --inputbox \
+                    "Enter a case-insensitive glob to match the full asset file path or file name. Use * and ? as wildcards; leave empty to show all assets." \
+                    11 90 "$asset_glob" 3>&1 1>&2 2>&3); then
+                    asset_glob=$new_glob
+                    asset_page=0
+                fi
+                continue
+                ;;
+            __RESET_GLOB__) asset_glob=""; asset_page=0; continue ;;
+            __PREV_PAGE__) ((asset_page--)); continue ;;
+            __NEXT_PAGE__) ((asset_page++)); continue ;;
+        esac
+        break
+    done
+
+    ebook=${ebook_by_id[$selected_ebook]-}
+    bookmark_spec=${bookmarks_by_id[$selected_ebook]-}
+
+    [[ -n $ebook ]] || return 1
+
+    # ------------------------------------------------------------
+    # Choose how to open the asset.
+    # ------------------------------------------------------------
+
+    action=$(
+        whiptail \
+            --title "Open Asset - Choose How to Open" \
+            --cancel-button "Back" \
+            --menu "How should the configured viewer open this asset?" \
+            15 90 4 \
+            "open"       "Just open" \
+            "bookmarks"  "Browse bookmarks" \
+            3>&1 1>&2 2>&3
+    )
+    status=$?
+
+    ((status != 0)) && return "$status"
+
+    case $action in
+        open)
+            open_evince "$ebook"
             ;;
+
+        bookmarks)
+            # ----------------------------------------------------
+            # Build bookmark menu.
+            #
+            # Bookmark format:
+            # bookmark label:page,another bookmark:another page
+            # ----------------------------------------------------
+
+            local bookmark label page page_label bookmark_id
+            local bookmark_selection bookmark_status
+
+            bookmark_id=1
+
+            local -a bookmark_items=()
+            local -A page_by_id=()
+
+            if [[ -n $bookmark_spec ]]; then
+                local -a bookmarks=()
+                IFS=',' read -r -a bookmarks <<< "$bookmark_spec"
+
+                for bookmark in "${bookmarks[@]}"; do
+                    [[ -n $bookmark ]] || continue
+                    [[ $bookmark == *:* ]] || continue
+
+                    label=${bookmark%%:*}
+                    page=${bookmark#*:}
+
+                    if [[ $(asset_kind "$ebook") == book ]]; then
+                        # A chapter can be a page range (Intro:1-10): open at its start.
+                        local page_range=$page
+                        page=${page%%-*}
+                        [[ $page =~ ^[0-9]+$ ]] || continue
+                        page_label="page $page_range"
+                    else
+                        # Audio/video bookmark: time position (start of a range).
+                        page=${page%%-*}
+                        babyrus_valid_time "$page" || continue
+                        page_label="at $page"
+                    fi
+
+                    page_by_id[$bookmark_id]=$page
+
+                    bookmark_items+=(
+                        "$bookmark_id"
+                        "$label    [$page_label]"
+                    )
+
+                    ((++bookmark_id))
+                done
+            fi
+
+            if ((${#bookmark_items[@]} == 0)); then
+                whiptail --msgbox "This asset has no valid bookmarks in NOTES_DB." 10 65
+                return 1
+            fi
+
+            # ----------------------------------------------------
+            # Select bookmark.
+            # ----------------------------------------------------
+
+            bookmark_selection=$(
+                whiptail \
+                    --title "Open Asset - Choose Bookmark" \
+                    --cancel-button "Back" \
+                    --menu "Choose a bookmark:" \
+                    22 90 14 \
+                    "${bookmark_items[@]}" \
+                    3>&1 1>&2 2>&3
+            )
+            bookmark_status=$?
+
+            ((bookmark_status != 0)) && return "$bookmark_status"
+
+            page=${page_by_id[$bookmark_selection]-}
+            [[ -n $page ]] || return 1
+
+            open_evince "$ebook" "$page" || return 1
+            ;;
+
         *)
-            # User pressed Cancel or closed dialog
-            return
+            return 1
             ;;
     esac
 }
@@ -8249,35 +8386,7 @@ open_note_ebook_page() {
     local selected_line="$NP_SELECTED_LINE"
     [[ -z "$selected_line" ]] && return 1
 
-    local selected_ebook=$(get_ebooks "$selected_line")
-    [[ -z "$selected_ebook" ]] && return 1
-
-    # Extract the chapters part from the selected_ebook
-    local chapters_part=$(cut -d'#' -f2 <<< "$selected_ebook")
-
-    if [[ -n "$chapters_part" ]]; then
-        # Chapters are present, prompt user to select one
-        local selected_chapter=$(get_chapters "$selected_ebook")
-
-        # >> Just open
-        if [[ "$selected_chapter" == ">> Just open" ]]; then
-            handle_no_chapters "$selected_ebook"
-            return
-        fi
-
-        if [ -n "$selected_chapter" ]; then
-            local page=$(extract_page "$selected_chapter")
-            [[ -z "$page" ]] && return 1
-            open_evince "$selected_ebook" "$page"
-        #else
-        #    # User canceled chapter selection; open without page
-        #    open_evince "$selected_ebook"
-        fi
-    else
-        # No chapters available; ask to open the ebook directly
-        #open_evince "$selected_ebook"
-        handle_no_chapters "$selected_ebook"
-    fi
+    notes_open_asset_from_line "$selected_line"
 }
 
 # Following code section is about doing operations with note filtered by tag.
@@ -8837,35 +8946,7 @@ open_note_ebook_page_from_filtered() {
     local selected_line="$NT_PICKED_LINE"
     [[ -z "$selected_line" ]] && return 1
 
-    local selected_ebook=$(get_ebooks "$selected_line")
-    [[ -z "$selected_ebook" ]] && return 1
-
-    # Extract the chapters part from the selected_ebook
-    local chapters_part=$(cut -d'#' -f2 <<< "$selected_ebook")
-
-    if [[ -n "$chapters_part" ]]; then
-        # Chapters are present, prompt user to select one
-        local selected_chapter=$(get_chapters "$selected_ebook")
-
-        # >> Just open
-        if [[ "$selected_chapter" == ">> Just open" ]]; then
-            handle_no_chapters "$selected_ebook"
-            return
-        fi
-
-        if [ -n "$selected_chapter" ]; then
-            local page=$(extract_page "$selected_chapter")
-            [[ -z "$page" ]] && return 1
-            open_evince "$selected_ebook" "$page"
-        #else
-        #    # User canceled chapter selection; open without page
-        #    open_evince "$selected_ebook"
-        fi
-    else
-        # No chapters available; ask to open the ebook directly
-        #open_evince "$selected_ebook"
-        handle_no_chapters "$selected_ebook"
-    fi
+    notes_open_asset_from_line "$selected_line"
 }
 
 associate_new_note_to_project() {
@@ -18459,90 +18540,10 @@ goals_remove_tag_from_note() {
 }
 
 open_note_ebook_page_from_project() {
-    local selected_line="$1" ebooks_part selected_ebook chapters_part
-    local ebook_path glob="" new_glob choice page_value
-    local page=1 page_size=50 total total_pages start end i k
-    local -a ebooks=() visible=() menu_items=()
-
+    local selected_line="$1"
     [[ -n "$selected_line" ]] || return 1
-    ebooks_part="$(cut -d'|' -f4 <<< "$selected_line")"
-    if [[ -z "$ebooks_part" ]]; then
-        whiptail --title "Select an asset" --msgbox \
-            "No assets are associated with this note." 8 60
-        return 1
-    fi
-    IFS=';' read -r -a ebooks <<< "$ebooks_part"
-    asset_tags_load
 
-    while :; do
-        visible=()
-        for i in "${!ebooks[@]}"; do
-            ebook_path="${ebooks[i]%%#*}"
-            if [[ -z "$glob" ]] || goals_glob_matches "$ebook_path" "$glob" || \
-               goals_glob_matches "${ebook_path##*/}" "$glob"; then
-                visible+=("$i")
-            fi
-        done
-
-        total=${#visible[@]}
-        total_pages=$(( (total + page_size - 1) / page_size ))
-        (( total_pages < 1 )) && total_pages=1
-        (( page > total_pages )) && page=$total_pages
-        start=$(( (page - 1) * page_size ))
-        end=$(( start + page_size ))
-        (( end > total )) && end=$total
-
-        menu_items=(
-            "__APPLY_GLOB__" "Apply glob (matches asset file path or file name)"
-            "__RESET_GLOB__" "Reset glob"
-        )
-        (( page > 1 )) && menu_items+=("__PREV_PAGE__" "<< Previous page")
-        for (( k=start; k<end; k++ )); do
-            i=${visible[k]}
-            menu_items+=("$i" "$(asset_menu_label "${ebooks[i]%%#*}")")
-        done
-        (( page < total_pages )) && menu_items+=("__NEXT_PAGE__" "Next page >>")
-
-        choice=$(whiptail --title "Select an asset" --cancel-button "Back" \
-            --menu "Choose an asset (page $page/$total_pages)\nFile path/name glob: ${glob:-none}  |  ${total} asset(s) shown" \
-            35 155 25 "${menu_items[@]}" 3>&1 1>&2 2>&3) || return 1
-        case "$choice" in
-            __APPLY_GLOB__)
-                if new_glob=$(whiptail --title "Apply Asset Glob" --inputbox \
-                    "Enter a case-insensitive glob to match the full asset file path or file name. Use * and ? as wildcards; leave empty to show all assets." \
-                    11 90 "$glob" 3>&1 1>&2 2>&3); then
-                    glob="$new_glob"
-                    page=1
-                fi
-                ;;
-            __RESET_GLOB__) glob=""; page=1 ;;
-            __PREV_PAGE__) (( page > 1 )) && page=$((page - 1)) ;;
-            __NEXT_PAGE__) (( page < total_pages )) && page=$((page + 1)) ;;
-            *)
-                [[ "$choice" =~ ^[0-9]+$ ]] || continue
-                (( choice >= 0 && choice < ${#ebooks[@]} )) || continue
-                selected_ebook="${ebooks[choice]}"
-                break
-                ;;
-        esac
-    done
-
-    [[ -n "$selected_ebook" ]] || return 1
-    chapters_part="${selected_ebook#*#}"
-    if [[ "$selected_ebook" == *#* && -n "$chapters_part" ]]; then
-        local selected_chapter
-        selected_chapter=$(get_chapters "$selected_ebook") || return 1
-        if [[ "$selected_chapter" == ">> Just open" ]]; then
-            handle_no_chapters "$selected_ebook"
-            return
-        fi
-        [[ -n "$selected_chapter" ]] || return 1
-        page_value=$(extract_page "$selected_chapter")
-        [[ -n "$page_value" ]] || return 1
-        open_evince "$selected_ebook" "$page_value"
-    else
-        handle_no_chapters "$selected_ebook"
-    fi
+    notes_open_asset_from_line "$selected_line"
 }
 
 do_stuff_with_project_file() {
@@ -22600,223 +22601,23 @@ Tag you have chosen will be added to the selected notes." 10 60
             note_path="$GOALS_PICKED_NOTE_PATH"
 
             # ------------------------------------------------------------
-            # Build ebook menu for the selected note.
+            # Open an asset of the selected note (the same screens as in
+            # Manage Notes: see notes_open_asset_from_line).
             # ------------------------------------------------------------
 
-            asset_tags_load
-            id=1
-            ebook_items=()
-            ebook_by_id=()
-            bookmarks_by_id=()
-
             while IFS= read -r dbline || [[ -n $dbline ]]; do
-                IFS='|' read -r _ db_note_path _ db_bookspec <<< "$dbline"
+                IFS='|' read -r _ db_note_path _ <<< "$dbline"
 
                 [[ $db_note_path == "$note_path" ]] || continue
 
-                local -a ebook_records=()
-                IFS=';' read -r -a ebook_records <<< "$db_bookspec"
-
-                for entry in "${ebook_records[@]}"; do
-                    [[ -n $entry ]] || continue
-
-                    # Separate ebook path from bookmark list.
-                    if [[ $entry == *'#'* ]]; then
-                        ebook=${entry%%#*}
-                        bookmark_spec=${entry#*#}
-                    else
-                        ebook=$entry
-                        bookmark_spec=""
-                    fi
-
-                    [[ -n $ebook ]] || continue
-
-                    ebook_by_id[$id]=$ebook
-                    bookmarks_by_id[$id]=$bookmark_spec
-
-                    ebook_items+=("$id" "$(asset_menu_label "$ebook")")
-
-                    ((++id))
-                done
-
-                # There should only be one matching note record.
-                break
+                notes_open_asset_from_line "$dbline"
+                return
             done < "$NOTES_DB"
 
-            if ((${#ebook_items[@]} == 0)); then
-                _dialog_msg \
-                    "No asset files were found for the selected note." \
-                    10 65
-                return 1
-            fi
-
-            # ------------------------------------------------------------
-            # Select ebook.
-            # ------------------------------------------------------------
-
-            # Paginated: 50 assets per page.
-            local asset_page=0
-            local asset_per_page=50
-            local asset_total=$(( ${#ebook_items[@]} / 2 ))
-            local asset_pages=$(( (asset_total + asset_per_page - 1) / asset_per_page ))
-            local asset_start asset_end asset_i
-            local -a asset_menu=()
-            ((asset_pages < 1)) && asset_pages=1
-
-            while true; do
-                ((asset_page >= asset_pages)) && asset_page=$((asset_pages - 1))
-                ((asset_page < 0)) && asset_page=0
-
-                asset_start=$(( asset_page * asset_per_page ))
-                asset_end=$(( asset_start + asset_per_page ))
-                ((asset_end > asset_total)) && asset_end=$asset_total
-
-                asset_menu=()
-                ((asset_page > 0)) && asset_menu+=("__PREV_PAGE__" "Previous page")
-                ((asset_page < asset_pages - 1)) && asset_menu+=("__NEXT_PAGE__" "Next page")
-                for ((asset_i = asset_start; asset_i < asset_end; asset_i++)); do
-                    asset_menu+=("${ebook_items[2*asset_i]}" "${ebook_items[2*asset_i+1]}")
-                done
-
-                selected_ebook=$(
-                    whiptail \
-                        --title "Open Asset - Choose Asset" \
-                        --cancel-button "Back" \
-                        --menu "Choose an asset to open with its configured viewer:\nPage $((asset_page + 1))/${asset_pages}  |  ${asset_total} asset(s)" \
-                        22 155 14 \
-                        "${asset_menu[@]}" \
-                        3>&1 1>&2 2>&3
-                )
-                status=$?
-
-                ((status != 0)) && return "$status"
-
-                case $selected_ebook in
-                    __PREV_PAGE__) ((asset_page--)); continue ;;
-                    __NEXT_PAGE__) ((asset_page++)); continue ;;
-                esac
-                break
-            done
-
-            ebook=${ebook_by_id[$selected_ebook]-}
-            bookmark_spec=${bookmarks_by_id[$selected_ebook]-}
-
-            [[ -n $ebook ]] || return 1
-
-            # ------------------------------------------------------------
-            # Choose how to open the ebook.
-            # ------------------------------------------------------------
-
-            action=$(
-                whiptail \
-                    --title "Open Asset - Choose How to Open" \
-                    --cancel-button "Back" \
-                    --menu "How should the configured viewer open this asset?" \
-                    15 90 4 \
-                    "open"       "Just open" \
-                    "bookmarks"  "Browse bookmarks" \
-                    3>&1 1>&2 2>&3
-            )
-            status=$?
-
-            ((status != 0)) && return "$status"
-
-            case $action in
-                open)
-                    ebook_open_at "$(get_open_command "$ebook")" "$ebook"
-                    ;;
-
-                bookmarks)
-                    # ----------------------------------------------------
-                    # Build bookmark menu.
-                    #
-                    # Bookmark format:
-                    # bookmark label:page,another bookmark:another page
-                    # ----------------------------------------------------
-
-                    local bookmark
-                    local label
-                    local page
-                    local page_label
-                    local bookmark_id
-
-                    local bookmark_selection
-                    local bookmark_status
-
-                    bookmark_id=1
-
-                    local -a bookmark_items=()
-                    local -A page_by_id=()
-
-                    if [[ -n $bookmark_spec ]]; then
-                        local -a bookmarks=()
-                        IFS=',' read -r -a bookmarks <<< "$bookmark_spec"
-
-                        for bookmark in "${bookmarks[@]}"; do
-                            [[ -n $bookmark ]] || continue
-                            [[ $bookmark == *:* ]] || continue
-
-                            label=${bookmark%%:*}
-                            page=${bookmark#*:}
-
-                            if [[ $(asset_kind "$ebook") == book ]]; then
-                                [[ $page =~ ^[0-9]+$ ]] || continue
-                                page_label="page $page"
-                            else
-                                # Audio/video bookmark: time position (start of a range).
-                                page=${page%%-*}
-                                babyrus_valid_time "$page" || continue
-                                page_label="at $page"
-                            fi
-
-                            page_by_id[$bookmark_id]=$page
-
-                            bookmark_items+=(
-                                "$bookmark_id"
-                                "$label    [$page_label]"
-                            )
-
-                            ((++bookmark_id))
-                        done
-                    fi
-
-                    if ((${#bookmark_items[@]} == 0)); then
-                        _dialog_msg \
-                            "This asset has no valid bookmarks in NOTES_DB." \
-                            10 65
-                        return 1
-                    fi
-
-                    # ----------------------------------------------------
-                    # Select bookmark.
-                    # ----------------------------------------------------
-
-                    bookmark_selection=$(
-                        whiptail \
-                            --title "Open Asset - Choose Bookmark" \
-                            --cancel-button "Back" \
-                            --menu "Choose a bookmark:" \
-                            22 90 14 \
-                            "${bookmark_items[@]}" \
-                            3>&1 1>&2 2>&3
-                    )
-                    bookmark_status=$?
-
-                    ((bookmark_status != 0)) && return "$bookmark_status"
-
-                    page=${page_by_id[$bookmark_selection]-}
-                    [[ -n $page ]] || return 1
-
-
-                    ebook_open_at "$(get_open_command "$ebook")" "$ebook" "$page" || return 1
-
-                    #_spawn "$vcmd__" "$page" -- "$ebook"
-                    ;;
-
-                *)
-                    return 1
-                    ;;
-            esac
+            _dialog_msg \
+                "No asset files were found for the selected note." \
+                10 65
+            return 1
         }
 
 
@@ -27624,223 +27425,23 @@ Tag you have chosen will be added to the selected notes." 10 60
             note_path="$GOALS_PICKED_NOTE_PATH"
 
             # ------------------------------------------------------------
-            # Build ebook menu for the selected note.
+            # Open an asset of the selected note (the same screens as in
+            # Manage Notes: see notes_open_asset_from_line).
             # ------------------------------------------------------------
 
-            asset_tags_load
-            id=1
-            ebook_items=()
-            ebook_by_id=()
-            bookmarks_by_id=()
-
             while IFS= read -r dbline || [[ -n $dbline ]]; do
-                IFS='|' read -r _ db_note_path _ db_bookspec <<< "$dbline"
+                IFS='|' read -r _ db_note_path _ <<< "$dbline"
 
                 [[ $db_note_path == "$note_path" ]] || continue
 
-                local -a ebook_records=()
-                IFS=';' read -r -a ebook_records <<< "$db_bookspec"
-
-                for entry in "${ebook_records[@]}"; do
-                    [[ -n $entry ]] || continue
-
-                    # Separate ebook path from bookmark list.
-                    if [[ $entry == *'#'* ]]; then
-                        ebook=${entry%%#*}
-                        bookmark_spec=${entry#*#}
-                    else
-                        ebook=$entry
-                        bookmark_spec=""
-                    fi
-
-                    [[ -n $ebook ]] || continue
-
-                    ebook_by_id[$id]=$ebook
-                    bookmarks_by_id[$id]=$bookmark_spec
-
-                    ebook_items+=("$id" "$(asset_menu_label "$ebook")")
-
-                    ((++id))
-                done
-
-                # There should only be one matching note record.
-                break
+                notes_open_asset_from_line "$dbline"
+                return
             done < "$NOTES_DB"
 
-            if ((${#ebook_items[@]} == 0)); then
-                _dialog_msg \
-                    "No asset files were found for the selected note." \
-                    10 65
-                return 1
-            fi
-
-            # ------------------------------------------------------------
-            # Select ebook.
-            # ------------------------------------------------------------
-
-            # Paginated: 50 assets per page.
-            local asset_page=0
-            local asset_per_page=50
-            local asset_total=$(( ${#ebook_items[@]} / 2 ))
-            local asset_pages=$(( (asset_total + asset_per_page - 1) / asset_per_page ))
-            local asset_start asset_end asset_i
-            local -a asset_menu=()
-            ((asset_pages < 1)) && asset_pages=1
-
-            while true; do
-                ((asset_page >= asset_pages)) && asset_page=$((asset_pages - 1))
-                ((asset_page < 0)) && asset_page=0
-
-                asset_start=$(( asset_page * asset_per_page ))
-                asset_end=$(( asset_start + asset_per_page ))
-                ((asset_end > asset_total)) && asset_end=$asset_total
-
-                asset_menu=()
-                ((asset_page > 0)) && asset_menu+=("__PREV_PAGE__" "Previous page")
-                ((asset_page < asset_pages - 1)) && asset_menu+=("__NEXT_PAGE__" "Next page")
-                for ((asset_i = asset_start; asset_i < asset_end; asset_i++)); do
-                    asset_menu+=("${ebook_items[2*asset_i]}" "${ebook_items[2*asset_i+1]}")
-                done
-
-                selected_ebook=$(
-                    whiptail \
-                        --title "Open Asset - Choose Asset" \
-                        --cancel-button "Back" \
-                        --menu "Choose an asset to open with its configured viewer:\nPage $((asset_page + 1))/${asset_pages}  |  ${asset_total} asset(s)" \
-                        22 155 14 \
-                        "${asset_menu[@]}" \
-                        3>&1 1>&2 2>&3
-                )
-                status=$?
-
-                ((status != 0)) && return "$status"
-
-                case $selected_ebook in
-                    __PREV_PAGE__) ((asset_page--)); continue ;;
-                    __NEXT_PAGE__) ((asset_page++)); continue ;;
-                esac
-                break
-            done
-
-            ebook=${ebook_by_id[$selected_ebook]-}
-            bookmark_spec=${bookmarks_by_id[$selected_ebook]-}
-
-            [[ -n $ebook ]] || return 1
-
-            # ------------------------------------------------------------
-            # Choose how to open the ebook.
-            # ------------------------------------------------------------
-
-            action=$(
-                whiptail \
-                    --title "Open Asset - Choose How to Open" \
-                    --cancel-button "Back" \
-                    --menu "How should the configured viewer open this asset?" \
-                    15 90 4 \
-                    "open"       "Just open" \
-                    "bookmarks"  "Browse bookmarks" \
-                    3>&1 1>&2 2>&3
-            )
-            status=$?
-
-            ((status != 0)) && return "$status"
-
-            case $action in
-                open)
-                    ebook_open_at "$(get_open_command "$ebook")" "$ebook"
-                    ;;
-
-                bookmarks)
-                    # ----------------------------------------------------
-                    # Build bookmark menu.
-                    #
-                    # Bookmark format:
-                    # bookmark label:page,another bookmark:another page
-                    # ----------------------------------------------------
-
-                    local bookmark
-                    local label
-                    local page
-                    local page_label
-                    local bookmark_id
-
-                    local bookmark_selection
-                    local bookmark_status
-
-                    bookmark_id=1
-
-                    local -a bookmark_items=()
-                    local -A page_by_id=()
-
-                    if [[ -n $bookmark_spec ]]; then
-                        local -a bookmarks=()
-                        IFS=',' read -r -a bookmarks <<< "$bookmark_spec"
-
-                        for bookmark in "${bookmarks[@]}"; do
-                            [[ -n $bookmark ]] || continue
-                            [[ $bookmark == *:* ]] || continue
-
-                            label=${bookmark%%:*}
-                            page=${bookmark#*:}
-
-                            if [[ $(asset_kind "$ebook") == book ]]; then
-                                [[ $page =~ ^[0-9]+$ ]] || continue
-                                page_label="page $page"
-                            else
-                                # Audio/video bookmark: time position (start of a range).
-                                page=${page%%-*}
-                                babyrus_valid_time "$page" || continue
-                                page_label="at $page"
-                            fi
-
-                            page_by_id[$bookmark_id]=$page
-
-                            bookmark_items+=(
-                                "$bookmark_id"
-                                "$label    [$page_label]"
-                            )
-
-                            ((++bookmark_id))
-                        done
-                    fi
-
-                    if ((${#bookmark_items[@]} == 0)); then
-                        _dialog_msg \
-                            "This asset has no valid bookmarks in NOTES_DB." \
-                            10 65
-                        return 1
-                    fi
-
-                    # ----------------------------------------------------
-                    # Select bookmark.
-                    # ----------------------------------------------------
-
-                    bookmark_selection=$(
-                        whiptail \
-                            --title "Open Asset - Choose Bookmark" \
-                            --cancel-button "Back" \
-                            --menu "Choose a bookmark:" \
-                            22 90 14 \
-                            "${bookmark_items[@]}" \
-                            3>&1 1>&2 2>&3
-                    )
-                    bookmark_status=$?
-
-                    ((bookmark_status != 0)) && return "$bookmark_status"
-
-                    page=${page_by_id[$bookmark_selection]-}
-                    [[ -n $page ]] || return 1
-
-
-                    ebook_open_at "$(get_open_command "$ebook")" "$ebook" "$page" || return 1
-
-                    #_spawn "$vcmd__" "$page" -- "$ebook"
-                    ;;
-
-                *)
-                    return 1
-                    ;;
-            esac
+            _dialog_msg \
+                "No asset files were found for the selected note." \
+                10 65
+            return 1
         }
 
 
