@@ -439,7 +439,7 @@ enforce_touch_files
 declare -A EXTENSION_COMMANDS=(
     ["txt"]="geany"
     ["pdf"]="evince"
-    ["epub"]="calibre"
+    ["epub"]="foliate"
     ["mobi"]="okular"
     ["azw3"]="okular"
     ["djvu"]="djview4"
@@ -22654,18 +22654,49 @@ Tag you have chosen will be added to the selected notes." 10 60
             # Select ebook.
             # ------------------------------------------------------------
 
-            selected_ebook=$(
-                whiptail \
-                    --title "Open Asset - Choose Asset" \
-                    --cancel-button "Back" \
-                    --menu "Choose an asset to open with its configured viewer:" \
-                    22 155 14 \
-                    "${ebook_items[@]}" \
-                    3>&1 1>&2 2>&3
-            )
-            status=$?
+            # Paginated: 50 assets per page.
+            local asset_page=0
+            local asset_per_page=50
+            local asset_total=$(( ${#ebook_items[@]} / 2 ))
+            local asset_pages=$(( (asset_total + asset_per_page - 1) / asset_per_page ))
+            local asset_start asset_end asset_i
+            local -a asset_menu=()
+            ((asset_pages < 1)) && asset_pages=1
 
-            ((status != 0)) && return "$status"
+            while true; do
+                ((asset_page >= asset_pages)) && asset_page=$((asset_pages - 1))
+                ((asset_page < 0)) && asset_page=0
+
+                asset_start=$(( asset_page * asset_per_page ))
+                asset_end=$(( asset_start + asset_per_page ))
+                ((asset_end > asset_total)) && asset_end=$asset_total
+
+                asset_menu=()
+                ((asset_page > 0)) && asset_menu+=("__PREV_PAGE__" "Previous page")
+                ((asset_page < asset_pages - 1)) && asset_menu+=("__NEXT_PAGE__" "Next page")
+                for ((asset_i = asset_start; asset_i < asset_end; asset_i++)); do
+                    asset_menu+=("${ebook_items[2*asset_i]}" "${ebook_items[2*asset_i+1]}")
+                done
+
+                selected_ebook=$(
+                    whiptail \
+                        --title "Open Asset - Choose Asset" \
+                        --cancel-button "Back" \
+                        --menu "Choose an asset to open with its configured viewer:\nPage $((asset_page + 1))/${asset_pages}  |  ${asset_total} asset(s)" \
+                        22 155 14 \
+                        "${asset_menu[@]}" \
+                        3>&1 1>&2 2>&3
+                )
+                status=$?
+
+                ((status != 0)) && return "$status"
+
+                case $selected_ebook in
+                    __PREV_PAGE__) ((asset_page--)); continue ;;
+                    __NEXT_PAGE__) ((asset_page++)); continue ;;
+                esac
+                break
+            done
 
             ebook=${ebook_by_id[$selected_ebook]-}
             bookmark_spec=${bookmarks_by_id[$selected_ebook]-}
@@ -22692,19 +22723,6 @@ Tag you have chosen will be added to the selected notes." 10 60
 
             case $action in
                 open)
-                    local open_choice
-                    open_choice=$(
-                        whiptail \
-                            --title "Open Asset" \
-                            --menu "What would you like to do?" \
-                            15 60 4 \
-                            "Open"   "Open the asset" \
-                            "Return" "Return without opening" \
-                            3>&1 1>&2 2>&3
-                    ) || return 1
-
-                    [[ $open_choice == "Open" ]] || return 1
-
                     ebook_open_at "$(get_open_command "$ebook")" "$ebook"
                     ;;
 
@@ -27660,18 +27678,49 @@ Tag you have chosen will be added to the selected notes." 10 60
             # Select ebook.
             # ------------------------------------------------------------
 
-            selected_ebook=$(
-                whiptail \
-                    --title "Open Asset - Choose Asset" \
-                    --cancel-button "Back" \
-                    --menu "Choose an asset to open with its configured viewer:" \
-                    22 155 14 \
-                    "${ebook_items[@]}" \
-                    3>&1 1>&2 2>&3
-            )
-            status=$?
+            # Paginated: 50 assets per page.
+            local asset_page=0
+            local asset_per_page=50
+            local asset_total=$(( ${#ebook_items[@]} / 2 ))
+            local asset_pages=$(( (asset_total + asset_per_page - 1) / asset_per_page ))
+            local asset_start asset_end asset_i
+            local -a asset_menu=()
+            ((asset_pages < 1)) && asset_pages=1
 
-            ((status != 0)) && return "$status"
+            while true; do
+                ((asset_page >= asset_pages)) && asset_page=$((asset_pages - 1))
+                ((asset_page < 0)) && asset_page=0
+
+                asset_start=$(( asset_page * asset_per_page ))
+                asset_end=$(( asset_start + asset_per_page ))
+                ((asset_end > asset_total)) && asset_end=$asset_total
+
+                asset_menu=()
+                ((asset_page > 0)) && asset_menu+=("__PREV_PAGE__" "Previous page")
+                ((asset_page < asset_pages - 1)) && asset_menu+=("__NEXT_PAGE__" "Next page")
+                for ((asset_i = asset_start; asset_i < asset_end; asset_i++)); do
+                    asset_menu+=("${ebook_items[2*asset_i]}" "${ebook_items[2*asset_i+1]}")
+                done
+
+                selected_ebook=$(
+                    whiptail \
+                        --title "Open Asset - Choose Asset" \
+                        --cancel-button "Back" \
+                        --menu "Choose an asset to open with its configured viewer:\nPage $((asset_page + 1))/${asset_pages}  |  ${asset_total} asset(s)" \
+                        22 155 14 \
+                        "${asset_menu[@]}" \
+                        3>&1 1>&2 2>&3
+                )
+                status=$?
+
+                ((status != 0)) && return "$status"
+
+                case $selected_ebook in
+                    __PREV_PAGE__) ((asset_page--)); continue ;;
+                    __NEXT_PAGE__) ((asset_page++)); continue ;;
+                esac
+                break
+            done
 
             ebook=${ebook_by_id[$selected_ebook]-}
             bookmark_spec=${bookmarks_by_id[$selected_ebook]-}
@@ -27698,19 +27747,6 @@ Tag you have chosen will be added to the selected notes." 10 60
 
             case $action in
                 open)
-                    local open_choice
-                    open_choice=$(
-                        whiptail \
-                            --title "Open Asset" \
-                            --menu "What would you like to do?" \
-                            15 60 4 \
-                            "Open"   "Open the asset" \
-                            "Return" "Return without opening" \
-                            3>&1 1>&2 2>&3
-                    ) || return 1
-
-                    [[ $open_choice == "Open" ]] || return 1
-
                     ebook_open_at "$(get_open_command "$ebook")" "$ebook"
                     ;;
 
