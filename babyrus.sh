@@ -9714,143 +9714,6 @@ do_note_filter_by_tag() {
         print_note_by_tag "$note_path___"         
     }
 
-    add_tag_to_notes_from_filtered() {
-        whiptail --title "Attention" --msgbox \
-"Step 1: Select tag to add.
-Step 2: Select multiple notes to add the tag to.
-
-Tag you have chosen will be added to the selected notes." 10 60
-        local notes_db="${NOTES_DB:-}"
-        local tags_db="${NOTES_TAGS_DB:-}"
-        local page_size="${PAGE_SIZE:-30}"
-
-        if [[ -z $notes_db || ! -r $notes_db || ! -w $notes_db ]]; then
-            printf 'ERROR: NOTES_DB must be set and writable: %s\n' "${notes_db:-<unset>}" >&2
-            return 1
-        fi
-
-        if [[ -z $tags_db || ! -r $tags_db ]]; then
-            printf 'ERROR: NOTES_TAGS_DB must be set and readable: %s\n' "${tags_db:-<unset>}" >&2
-            return 1
-        fi
-
-        if ! command -v whiptail >/dev/null 2>&1; then
-            printf 'ERROR: whiptail is not installed.\n' >&2
-            return 1
-        fi
-
-        if [[ $# -eq 0 ]]; then
-            printf 'ERROR: pass filtered note lines as arguments.\n' >&2
-            return 1
-        fi
-
-        local -a all_notes=("$@")
-        local total="${#all_notes[@]}"
-
-        (( total == 0 )) && {
-            whiptail --msgbox "No filtered notes found. Add a note and try again." 8 50
-            return 1
-        }
-
-        local page_count=$(( (total + page_size - 1) / page_size ))
-
-        local tmp_sel=""
-        local tmp_db=""
-        trap 'rm -f -- "$tmp_sel" "$tmp_db"' RETURN
-
-        local -a tag_menu=()
-        local tag
-        while IFS= read -r tag || [[ -n $tag ]]; do
-            [[ -n $tag ]] || continue
-            tag_menu+=("$tag" "")
-        done < "$tags_db"
-
-        if (( ${#tag_menu[@]} == 0 )); then
-            whiptail --msgbox "No note tags found. Add a tag and try again." 8 50
-            return 1
-        fi
-
-        # Tag list with __FILTER__ / __RESET_FILTER__ (same large box as __CHANGE_TAG__).
-        # [NO TAG] is not offered: it is not a real tag that could be added to notes.
-        local selected_tag
-        nt_pick_tag "Add Tag to Notes - Step 1: Choose Tag" "Choose the tag that will be added to the notes you select next." 0 || return 1
-        selected_tag="$NT_PICKED_TAG"
-
-        local -A selected_paths=()
-        local p
-
-        while :; do
-            # Notes checklist with __APPLY_GLOB__ / __RESET_GLOB__ items.
-            NT_PICK_PROMPT="Step 2: choose the notes that should receive the tag." nt_pick_notes_checklist "Add Tag to Notes - Step 2: Choose Notes" "add_tag" "Add tag to selected notes" "${all_notes[@]}" || return 1
-
-            selected_paths=()
-            for p in "${NT_CHECKED_PATHS[@]}"; do
-                selected_paths["$p"]=1
-            done
-
-            local selected_count="${#selected_paths[@]}"
-            (( selected_count == 0 )) && continue
-
-            if ! whiptail --title "Confirm" \
-                --yesno "Add tag \"$selected_tag\" to $selected_count selected note(s)?" \
-                10 70; then
-                NT_PRESELECT_PATHS=("${NT_CHECKED_PATHS[@]}")
-                continue
-            fi
-
-                tmp_sel=$(mktemp "${TMPDIR:-/tmp}/notes_sel.XXXXXX") || return 1
-                tmp_db=$(mktemp "${notes_db}.XXXXXX") || { rm -f -- "$tmp_sel"; return 1; }
-
-                {
-                    local p
-                    for p in "${!selected_paths[@]}"; do
-                        printf '%s\n' "$p"
-                    done
-                } > "$tmp_sel"
-
-                awk -F'|' -v OFS='|' -v tag="$selected_tag" -v selfile="$tmp_sel" '
-                    BEGIN {
-                        while ((getline p < selfile) > 0) sel[p] = 1
-                        close(selfile)
-                    }
-
-                    function has_tag(tags, tag,   n, a, i) {
-                        if (tags == "") return 0
-                        n = split(tags, a, /,/)
-                        for (i = 1; i <= n; i++) {
-                            if (a[i] == tag) return 1
-                        }
-                        return 0
-                    }
-
-                    function append_tag(tags, tag,   n, a, i, out) {
-                        if (tags == "") return tag
-                        n = split(tags, a, /,/)
-                        out = ""
-                        for (i = 1; i <= n; i++) {
-                            if (a[i] == "" || a[i] == tag) continue
-                            out = (out == "" ? a[i] : out "," a[i])
-                        }
-                        return (out == "" ? tag : out "," tag)
-                    }
-
-                    {
-                        if (sel[$2] && !has_tag($3, tag)) {
-                            $3 = append_tag($3, tag)
-                        }
-                        print
-                    }
-                ' "$notes_db" > "$tmp_db" || { rm -f -- "$tmp_sel" "$tmp_db"; return 1; }
-
-                mv -- "$tmp_db" "$notes_db" || { rm -f -- "$tmp_sel" "$tmp_db"; return 1; }
-                rm -f -- "$tmp_sel"
-                tmp_sel=""
-
-                whiptail --msgbox "Tag \"$selected_tag\" added to selected notes." 8 60
-                return 0
-        done
-    }
-
     lookup_info_by_tag() {
         if [[ $# -eq 0 ]]; then
             whiptail --title "Alert" \
@@ -9876,7 +9739,7 @@ Tag you have chosen will be added to the selected notes." 10 60
 
     # Initial message
     whiptail --title "Do Stuff by Tag" --msgbox "The following advanced feature lets you narrow down note entries \
-by their associated tag (or [NO TAG] to work with the notes that have no tag) and do stuff with them. You can add a new note, edit note or open associated assets. You can also associate a note to multiple projects.\n\n\
+by their associated tag (or [NO TAG] to work with the notes that have no tag) and do stuff with them. You can add a new note, edit note or open associated assets. You can also associate a note to multiple projects, or add/remove a tag to/from many notes at once.\n\n\
 In the filtered view, __CHANGE_TAG__ filters the notes by a different tag and __REVERT_TAG__ goes back to the tag you chose at the start. Lists of notes and projects can be narrowed down with __APPLY_GLOB__ / __RESET_GLOB__.\n\n\
 After creating a new note, you can choose to associate it to a project file. Afterwards, you can do stuff with it from Manage Goals section such as View Note or Open assets." 22 76
 
@@ -9898,10 +9761,9 @@ After creating a new note, you can choose to associate it to a project file. Aft
         [[ "$chosen_tag" == "$NT_NO_TAG_LABEL" ]] && no_tag_mode=1
 
         local add_note_label="Add note with same tag"
-        local add_tag_label="Add another tag to notes"
+        local add_tag_label="Add/remove tag to notes"
         if (( no_tag_mode )); then
             add_note_label="Add note with no tag"
-            add_tag_label="Add tag to notes"
         fi
 
         local status_text="Current tag: ${chosen_tag}"
@@ -9919,7 +9781,7 @@ After creating a new note, you can choose to associate it to a project file. Aft
 
         # Everything except changing the tag and adding a new note needs at least one filtered note.
         case "$choice" in
-            "__CHANGE_TAG__"|"__REVERT_TAG__"|"$add_note_label") ;;
+            "__CHANGE_TAG__"|"__REVERT_TAG__"|"$add_note_label"|"$add_tag_label") ;;
             *)
                 if [[ ${#FILTERED_NOTES_BY_TAG[@]} -eq 0 ]]; then
                     whiptail --title "Attention" --msgbox \
@@ -9988,8 +9850,8 @@ After creating a new note, you can choose to associate it to a project file. Aft
             "Print note using printer")
                 print_note_from_filtered "${FILTERED_NOTES_BY_TAG[@]}"
                 ;;
-            "Add another tag to notes"|"Add tag to notes")
-                add_tag_to_notes_from_filtered "${FILTERED_NOTES_BY_TAG[@]}"
+            "Add/remove tag to notes")
+                add_remove_tag_to_notes "$chosen_tag"
                 ;;
         esac
     done
@@ -11764,6 +11626,279 @@ np_pick_note_for_tag() {
 
     rm -f "$src"
     return $rc
+}
+
+# ---------------------------------------------------------------------------
+# Do Stuff by Tag -> Step 2 -> Add/remove tag to notes
+# ---------------------------------------------------------------------------
+
+# nt_tags_contain TAGS TAG: 0 when the comma-separated TAGS list holds TAG.
+nt_tags_contain() {
+    local tags="$1" tag="$2" t
+    local -a parts=()
+    IFS=',' read -ra parts <<< "$tags"
+    for t in "${parts[@]}"; do
+        t="${t#"${t%%[![:space:]]*}"}"
+        t="${t%"${t##*[![:space:]]}"}"
+        [[ "$t" == "$tag" ]] && return 0
+    done
+    return 1
+}
+
+# nt_apply_tag_to_notes add|remove TAG LISTFILE
+# Adds TAG to / removes TAG from the notes of $NOTES_DB whose path is listed
+# (one per line) in LISTFILE. All other fields of every line stay untouched.
+# Never touches $NOTES_TAGS_DB. Returns 1 when the database could not be written.
+nt_apply_tag_to_notes() {
+    local mode="$1" tag="$2" list="$3" tmp
+    tmp=$(mktemp "${NOTES_DB}.XXXXXX") || return 1
+    NT_TAG="$tag" NT_MODE="$mode" awk -F'|' '
+        BEGIN { OFS = "|" }
+        NR == FNR { m[$0] = 1; next }
+        ($2 in m) {
+            tag = ENVIRON["NT_TAG"]; mode = ENVIRON["NT_MODE"]
+            n = split($3, a, ","); out = ""; found = 0
+            for (i = 1; i <= n; i++) {
+                x = a[i]
+                gsub(/^[ \t]+|[ \t]+$/, "", x)
+                if (x == "") continue
+                if (x == tag) { found = 1; if (mode == "remove") continue }
+                out = out (out == "" ? "" : ",") x
+            }
+            if (mode == "add" && !found) out = out (out == "" ? "" : ",") tag
+            $3 = out
+        }
+        { print }
+    ' "$list" "$NOTES_DB" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+    chmod --reference="$NOTES_DB" "$tmp" 2>/dev/null
+    mv -- "$tmp" "$NOTES_DB" || { rm -f -- "$tmp"; return 1; }
+}
+
+# add_remove_tag_to_notes START_TAG
+# One paginated checklist (50 notes per page) of ALL registered notes, filtered by
+# the current tag (START_TAG, [NO TAG] or [ANY TAG]). Action items:
+#   __CURRENT_FILTER__      change the tag the notes are filtered by (this list only)
+#   __APPLY_GLOB__ / __RESET_GLOB__   glob on the note file name
+#   __TARGET_TAG__          choose the tag to add / remove (registered tags only)
+#   __add_target_tag__ / __remove_target_tag__   apply to the ticked notes
+# Tick notes with SPACE, tick ONE action item and press OK. The list is read
+# from $NOTES_DB on every redraw, so it always shows the current tags.
+add_remove_tag_to_notes() {
+    local cur_tag="${1:-$NT_NO_TAG_LABEL}" target_tag=""
+    local total pages start end i line path ntags t result state n_sel p key h w lh
+    local mode verb prep has n_vis skipped new_tag_label list new_line np_
+    local -a items sel actions all_tags=() no_pinned=() affected=() preview=() report=()
+    local -a filter_pinned=("[NO TAG]" "Only notes with no tag associated" "[ANY TAG]" "All notes (any tag or none)")
+    local -A chosen aff
+
+    if [[ ! -f "$NOTES_DB" || ! -s "$NOTES_DB" ]]; then
+        whiptail --title "Attention" --msgbox "No notes found. Add at least one note and try again." 8 60
+        return 1
+    fi
+
+    np_reset
+    NP_SRC_FILE="$NOTES_DB"
+    NP_GLOB_BY_FILE=1       # the glob matches the note file name (paths are shown)
+    NP_SHOW_PATH=1
+    NP_PATH_MAX=110
+
+    while :; do
+        case "$cur_tag" in
+            "$NT_NO_TAG_LABEL") NP_TAGF="$NP_NO_TAG_VALUE" ;;
+            "[ANY TAG]")        NP_TAGF="" ;;
+            *)                  NP_TAGF="$cur_tag" ;;
+        esac
+        np_filter_apply
+        total=${#NP_FILTERED[@]}
+        pages=$(( (total + NP_PAGE_SIZE - 1) / NP_PAGE_SIZE ))
+        (( pages < 1 )) && pages=1
+        (( NP_PAGE >= pages )) && NP_PAGE=$(( pages - 1 ))
+        (( NP_PAGE < 0 )) && NP_PAGE=0
+        start=$(( NP_PAGE * NP_PAGE_SIZE ))
+        end=$(( start + NP_PAGE_SIZE ))
+        (( end > total )) && end=$total
+
+        items=(
+            "__CURRENT_FILTER__" "Change the tag filter (current: ${cur_tag})" "OFF"
+            "__APPLY_GLOB__" "Filter by glob (note file name)${NP_GLOB:+   [glob: $NP_GLOB]}" "OFF"
+            "__RESET_GLOB__" "Reset glob filter" "OFF"
+            "__TARGET_TAG__" "Choose the target tag (target: ${target_tag:-(none)})" "OFF"
+            "__add_target_tag__" "Add the target tag to the selected notes" "OFF"
+            "__remove_target_tag__" "Remove the target tag from the selected notes" "OFF"
+        )
+        (( NP_PAGE > 0 )) && items+=("__PREV_PAGE__" "Previous page" "OFF")
+        (( NP_PAGE < pages - 1 )) && items+=("__NEXT_PAGE__" "Next page" "OFF")
+
+        # Only ticked notes that are listed right now (tag filter + glob) count.
+        n_sel=0
+        for (( i=0; i<total; i++ )); do
+            IFS='|' read -r _ path _ <<< "${NP_FILTERED[i]}"
+            [[ "${NP_SEL["$path"]:-0}" == "1" ]] && n_sel=$(( n_sel + 1 ))
+        done
+
+        for (( i=start; i<end; i++ )); do
+            line="${NP_FILTERED[i]}"
+            IFS='|' read -r _ path _ <<< "$line"
+            state="OFF"
+            [[ "${NP_SEL["$path"]:-0}" == "1" ]] && state="ON"
+            items+=("n$(( i + 1 ))" "$(np_item_label "$line")" "$state")
+        done
+
+        read -r h w lh <<< "$(np_dims "$NP_WIDTH")"
+        result=$(whiptail --title "Add/Remove Tag to Notes" --cancel-button "Back" \
+            --checklist "Tag filter: ${cur_tag}  |  Target tag: ${target_tag:-(none)}  |  glob (file name): ${NP_GLOB:-(none)}\nPage $((NP_PAGE + 1))/${pages}  |  ${total} note(s) listed  |  selected: ${n_sel}\nTick notes with SPACE; tick ONE action item and press OK to run it." \
+            "$h" "$w" "$lh" "${items[@]}" 3>&1 1>&2 2>&3) || return 0
+
+        result=${result//\"/}
+        read -r -a sel <<< "$result"
+        chosen=()
+        for t in "${sel[@]}"; do chosen["$t"]=1; done
+
+        # Remember the ticks of the notes shown on this page.
+        for (( i=start; i<end; i++ )); do
+            IFS='|' read -r _ path _ <<< "${NP_FILTERED[i]}"
+            if [[ -n "${chosen["n$(( i + 1 ))"]+x}" ]]; then
+                NP_SEL["$path"]=1
+            else
+                NP_SEL["$path"]=0
+            fi
+        done
+
+        actions=()
+        for t in "${sel[@]}"; do
+            [[ "$t" == __* ]] && actions+=("$t")
+        done
+        (( ${#actions[@]} == 0 )) && continue
+        if (( ${#actions[@]} > 1 )); then
+            if [[ " ${actions[*]} " == *" __add_target_tag__ "* && " ${actions[*]} " == *" __remove_target_tag__ "* ]]; then
+                whiptail --title "Invalid Selection" --msgbox "__add_target_tag__ and __remove_target_tag__ cannot be selected at the same time." 9 80
+            else
+                whiptail --title "Invalid Selection" --msgbox "Please tick only ONE action item at a time (filter, glob, target tag, add, remove or page navigation)." 9 100
+            fi
+            continue
+        fi
+
+        case "${actions[0]}" in
+            __CURRENT_FILTER__)
+                all_tags=()
+                if [[ -f "$NOTES_TAGS_DB" ]]; then
+                    while IFS= read -r t || [[ -n "$t" ]]; do
+                        [[ -n "$t" ]] && all_tags+=("$t")
+                    done < "$NOTES_TAGS_DB"
+                fi
+                np_tag_menu "Add/Remove Tag - Choose Tag Filter" "Choose the tag to list the notes by (current: ${cur_tag})." "$NP_WIDTH" filter_pinned all_tags 1 || continue
+                if [[ "$NP_PICKED_TAG" != "$cur_tag" ]]; then
+                    cur_tag="$NP_PICKED_TAG"
+                    # Notes that are no longer listed must never be modified by accident.
+                    NP_SEL=()
+                    NP_PAGE=0
+                fi
+                ;;
+            __APPLY_GLOB__) np_ask_glob ;;
+            __RESET_GLOB__) NP_GLOB=""; NP_PAGE=0 ;;
+            __PREV_PAGE__)  (( NP_PAGE-- )) ;;
+            __NEXT_PAGE__)  (( NP_PAGE++ )) ;;
+            __TARGET_TAG__)
+                all_tags=()
+                if [[ -f "$NOTES_TAGS_DB" ]]; then
+                    while IFS= read -r t || [[ -n "$t" ]]; do
+                        [[ -n "$t" ]] && all_tags+=("$t")
+                    done < "$NOTES_TAGS_DB"
+                fi
+                if (( ${#all_tags[@]} == 0 )); then
+                    whiptail --title "Attention" --msgbox "No note tags found. Register a tag and try again." 8 60
+                    continue
+                fi
+                # [NO TAG] / [ANY TAG] are not real tags: not offered here.
+                np_tag_menu "Add/Remove Tag - Choose Target Tag" "Choose the tag to add to / remove from the selected notes." "$NP_WIDTH" no_pinned all_tags 1 || continue
+                target_tag="$NP_PICKED_TAG"
+                ;;
+            __add_target_tag__|__remove_target_tag__)
+                if [[ "${actions[0]}" == "__add_target_tag__" ]]; then
+                    mode="add"; verb="Add"; prep="to"
+                else
+                    mode="remove"; verb="Remove"; prep="from"
+                fi
+                if [[ -z "$target_tag" ]]; then
+                    whiptail --title "Attention" --msgbox "No target tag chosen yet. Use __TARGET_TAG__ to choose the tag first." 9 80
+                    continue
+                fi
+
+                # Ticked notes that are listed right now, split in to-change / skipped.
+                n_vis=0; skipped=0
+                affected=(); preview=()
+                for (( i=0; i<total; i++ )); do
+                    line="${NP_FILTERED[i]}"
+                    IFS='|' read -r _ path ntags _ <<< "$line"
+                    [[ "${NP_SEL["$path"]:-0}" == "1" ]] || continue
+                    n_vis=$(( n_vis + 1 ))
+                    has=0
+                    nt_tags_contain "$ntags" "$target_tag" && has=1
+                    if [[ "$mode" == "add" && $has -eq 1 ]] || [[ "$mode" == "remove" && $has -eq 0 ]]; then
+                        skipped=$(( skipped + 1 ))
+                        continue
+                    fi
+                    affected+=("$path")
+                    preview+=("$(eb_trunc_path "$path" 110) $(format_tags_short "$ntags")")
+                done
+
+                if (( n_vis == 0 )); then
+                    whiptail --title "Attention" --msgbox "Please tick at least one listed note first." 8 60
+                    continue
+                fi
+                if (( ${#affected[@]} == 0 )); then
+                    if [[ "$mode" == "add" ]]; then
+                        whiptail --title "Nothing to do" --msgbox "All ${n_vis} selected note(s) already have the tag '${target_tag}'. Nothing was changed." 9 80
+                    else
+                        whiptail --title "Nothing to do" --msgbox "None of the ${n_vis} selected note(s) has the tag '${target_tag}'. Nothing was changed." 9 80
+                    fi
+                    continue
+                fi
+
+                local msg="${verb} the tag '${target_tag}' ${prep} ${#affected[@]} note(s):"$'\n\n'
+                msg+="$(np_preview_list preview)"
+                if (( skipped > 0 )); then
+                    if [[ "$mode" == "add" ]]; then
+                        msg+=$'\n\n'"${skipped} selected note(s) already have this tag and are skipped."
+                    else
+                        msg+=$'\n\n'"${skipped} selected note(s) do not have this tag and are skipped."
+                    fi
+                fi
+                whiptail --scrolltext --title "Confirm" --yesno "$msg" 24 155 || continue
+
+                list=$(mktemp) || { whiptail --msgbox "Error creating temp file." 8 40; continue; }
+                printf '%s\n' "${affected[@]}" > "$list"
+                if ! nt_apply_tag_to_notes "$mode" "$target_tag" "$list"; then
+                    rm -f -- "$list"
+                    whiptail --title "Error" --msgbox "Could not update the notes database. Nothing was changed." 9 70
+                    continue
+                fi
+                rm -f -- "$list"
+
+                # Report with the UPDATED tags, read back from the database.
+                aff=()
+                for p in "${affected[@]}"; do aff["$p"]=1; done
+                report=()
+                while IFS= read -r new_line || [[ -n "$new_line" ]]; do
+                    IFS='|' read -r _ np_ ntags _ <<< "$new_line"
+                    [[ -n "$np_" && -n "${aff["$np_"]+x}" ]] || continue
+                    report+=("$(eb_trunc_path "$np_" 110) $(format_tags_short "$ntags")")
+                done < "$NOTES_DB"
+
+                if [[ "$mode" == "add" ]]; then
+                    msg="Tag '${target_tag}' was added to ${#affected[@]} note(s):"$'\n\n'
+                else
+                    msg="Tag '${target_tag}' was removed from ${#affected[@]} note(s):"$'\n\n'
+                fi
+                msg+="$(np_preview_list report)"
+                (( skipped > 0 )) && msg+=$'\n\n'"${skipped} selected note(s) were skipped (nothing to change)."
+                whiptail --scrolltext --title "Done" --msgbox "$msg" 24 155
+
+                # Fresh start: the list is redrawn from the database with the new tags.
+                NP_SEL=()
+                ;;
+        esac
+    done
 }
 
 # Main menu function
