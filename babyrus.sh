@@ -11674,19 +11674,55 @@ nt_apply_tag_to_notes() {
     mv -- "$tmp" "$NOTES_DB" || { rm -f -- "$tmp"; return 1; }
 }
 
-# add_remove_tag_to_notes START_TAG
-# One paginated checklist (50 notes per page) of ALL registered notes, filtered by
-# the current tag (START_TAG, [NO TAG] or [ANY TAG]). Action items:
-#   __CURRENT_FILTER__      change the tag the notes are filtered by (this list only)
-#   __APPLY_GLOB__ / __RESET_GLOB__   glob on the note file name
-#   __TARGET_TAG__          choose the tag to add / remove (registered tags only)
-#   __add_target_tag__ / __remove_target_tag__   apply to the ticked notes
-# Tick notes with SPACE, tick ONE action item and press OK. The list is read
-# from $NOTES_DB on every redraw, so it always shows the current tags.
-add_remove_tag_to_notes() {
-    local cur_tag="${1:-$NT_NO_TAG_LABEL}" target_tag=""
-    local total pages start end i line path ntags t result state n_sel p key h w lh
-    local mode verb prep has n_vis skipped new_tag_label list new_line np_
+# nt_tags_of_lines: reads NOTES_DB style lines on stdin, prints their unique tags (sorted).
+nt_tags_of_lines() {
+    awk -F'|' '
+        {
+            n = split($3, a, ",")
+            for (i = 1; i <= n; i++) {
+                x = a[i]
+                gsub(/^[ \t]+|[ \t]+$/, "", x)
+                if (x != "") seen[x] = 1
+            }
+        }
+        END { for (x in seen) print x }' | sort -f
+}
+
+# nt_linked_notes_file PROJECT_PATH OUTFILE
+# Writes the $NOTES_DB lines of the notes linked to the project into OUTFILE.
+nt_linked_notes_file() {
+    awk -F'|' -v p="$1" '
+        NR == FNR {
+            if ($2 == p) {
+                n = split($3, a, ",")
+                for (i = 1; i <= n; i++) if (a[i] != "") m[a[i]] = 1
+            }
+            next
+        }
+        ($2 in m)' "$PROJECTS_DB" "$NOTES_DB" > "$2"
+}
+
+# nt_tag_engine POOL START_TAG [PROJECT_PATH]
+# One paginated checklist (50 notes per page). Tick notes with SPACE, tick ONE
+# action item and press OK. The list is re-read from the databases on every
+# redraw, so it always shows the current tags.
+#
+# POOL=all     every registered note. One __TARGET_TAG__ item (all registered
+#              tags) serves both actions. __CURRENT_FILTER__ offers all tags.
+# POOL=linked  only the notes linked to project PROJECT_PATH. Two target items:
+#              __TARGET_TAG_ADD__ (all registered tags) and __TARGET_TAG_REMOVE__
+#              (only tags found in the notes that are listed right now, i.e.
+#              after __CURRENT_FILTER__ and the glob). __CURRENT_FILTER__ offers
+#              the tags of the linked notes.
+#
+# Action items: __CURRENT_FILTER__, __APPLY_GLOB__ / __RESET_GLOB__ (note file
+# name), the target item(s), __add_target_tag__, __remove_target_tag__ and the
+# page items. $NOTES_TAGS_DB is never modified.
+nt_tag_engine() {
+    local pool="$1" cur_tag="${2:-$NT_NO_TAG_LABEL}" project_path="${3:-}"
+    local split=0 src="" tag_add="" tag_rm="" target_tag="" title_txt="Add/Remove Tag to Notes"
+    local total pages start end i line path ntags t result state n_sel p h w lh
+    local mode verb prep has n_vis skipped list new_line np_ hdr missing_item
     local -a items sel actions all_tags=() no_pinned=() affected=() preview=() report=()
     local -a filter_pinned=("[NO TAG]" "Only notes with no tag associated" "[ANY TAG]" "All notes (any tag or none)")
     local -A chosen aff
@@ -11697,12 +11733,26 @@ add_remove_tag_to_notes() {
     fi
 
     np_reset
-    NP_SRC_FILE="$NOTES_DB"
+    if [[ "$pool" == "linked" ]]; then
+        split=1
+        title_txt="Add/Remove Tag to Linked Notes"
+        src=$(mktemp) || return 1
+        nt_linked_notes_file "$project_path" "$src"
+        if [[ ! -s "$src" ]]; then
+            rm -f -- "$src"
+            whiptail --title "Attention" --msgbox "No notes are linked to this project." 8 60
+            return 1
+        fi
+        NP_SRC_FILE="$src"
+    else
+        NP_SRC_FILE="$NOTES_DB"
+    fi
     NP_GLOB_BY_FILE=1       # the glob matches the note file name (paths are shown)
     NP_SHOW_PATH=1
     NP_PATH_MAX=110
 
     while :; do
+        (( split )) && nt_linked_notes_file "$project_path" "$src"
         case "$cur_tag" in
             "$NT_NO_TAG_LABEL") NP_TAGF="$NP_NO_TAG_VALUE" ;;
             "[ANY TAG]")        NP_TAGF="" ;;
@@ -11718,11 +11768,33 @@ add_remove_tag_to_notes() {
         end=$(( start + NP_PAGE_SIZE ))
         (( end > total )) && end=$total
 
+        # A remove target that is no longer in any listed note (filter, glob or an
+        # earlier removal) is dropped: only tags of the listed notes are offered.
+        if (( split )) && [[ -n "$tag_rm" ]]; then
+            has=0
+            for line in "${NP_FILTERED[@]}"; do
+                IFS='|' read -r _ _ ntags _ <<< "$line"
+                if nt_tags_contain "$ntags" "$tag_rm"; then has=1; break; fi
+            done
+            (( has )) || tag_rm=""
+        fi
+
         items=(
             "__CURRENT_FILTER__" "Change the tag filter (current: ${cur_tag})" "OFF"
             "__APPLY_GLOB__" "Filter by glob (note file name)${NP_GLOB:+   [glob: $NP_GLOB]}" "OFF"
             "__RESET_GLOB__" "Reset glob filter" "OFF"
-            "__TARGET_TAG__" "Choose the target tag (target: ${target_tag:-(none)})" "OFF"
+        )
+        if (( split )); then
+            items+=(
+                "__TARGET_TAG_ADD__" "Choose the tag to add (target: ${tag_add:-(none)})" "OFF"
+                "__TARGET_TAG_REMOVE__" "Choose the tag to remove (target: ${tag_rm:-(none)})" "OFF"
+            )
+            hdr="Tag filter: ${cur_tag}  |  Tag to add: ${tag_add:-(none)}  |  Tag to remove: ${tag_rm:-(none)}  |  glob (file name): ${NP_GLOB:-(none)}"
+        else
+            items+=("__TARGET_TAG__" "Choose the target tag (target: ${tag_add:-(none)})" "OFF")
+            hdr="Tag filter: ${cur_tag}  |  Target tag: ${tag_add:-(none)}  |  glob (file name): ${NP_GLOB:-(none)}"
+        fi
+        items+=(
             "__add_target_tag__" "Add the target tag to the selected notes" "OFF"
             "__remove_target_tag__" "Remove the target tag from the selected notes" "OFF"
         )
@@ -11745,9 +11817,9 @@ add_remove_tag_to_notes() {
         done
 
         read -r h w lh <<< "$(np_dims "$NP_WIDTH")"
-        result=$(whiptail --title "Add/Remove Tag to Notes" --cancel-button "Back" \
-            --checklist "Tag filter: ${cur_tag}  |  Target tag: ${target_tag:-(none)}  |  glob (file name): ${NP_GLOB:-(none)}\nPage $((NP_PAGE + 1))/${pages}  |  ${total} note(s) listed  |  selected: ${n_sel}\nTick notes with SPACE; tick ONE action item and press OK to run it." \
-            "$h" "$w" "$lh" "${items[@]}" 3>&1 1>&2 2>&3) || return 0
+        result=$(whiptail --title "$title_txt" --cancel-button "Back" \
+            --checklist "${hdr}\nPage $((NP_PAGE + 1))/${pages}  |  ${total} note(s) listed  |  selected: ${n_sel}\nTick notes with SPACE; tick ONE action item and press OK to run it." \
+            "$h" "$w" "$lh" "${items[@]}" 3>&1 1>&2 2>&3) || break
 
         result=${result//\"/}
         read -r -a sel <<< "$result"
@@ -11781,7 +11853,16 @@ add_remove_tag_to_notes() {
         case "${actions[0]}" in
             __CURRENT_FILTER__)
                 all_tags=()
-                if [[ -f "$NOTES_TAGS_DB" ]]; then
+                if (( split )); then
+                    # Tags of the linked notes that pass the glob (any tag filter ignored).
+                    local saved_tagf="$NP_TAGF"
+                    NP_TAGF=""
+                    np_filter_apply
+                    NP_TAGF="$saved_tagf"
+                    if (( ${#NP_FILTERED[@]} > 0 )); then
+                        mapfile -t all_tags < <(printf '%s\n' "${NP_FILTERED[@]}" | nt_tags_of_lines)
+                    fi
+                elif [[ -f "$NOTES_TAGS_DB" ]]; then
                     while IFS= read -r t || [[ -n "$t" ]]; do
                         [[ -n "$t" ]] && all_tags+=("$t")
                     done < "$NOTES_TAGS_DB"
@@ -11798,7 +11879,7 @@ add_remove_tag_to_notes() {
             __RESET_GLOB__) NP_GLOB=""; NP_PAGE=0 ;;
             __PREV_PAGE__)  (( NP_PAGE-- )) ;;
             __NEXT_PAGE__)  (( NP_PAGE++ )) ;;
-            __TARGET_TAG__)
+            __TARGET_TAG__|__TARGET_TAG_ADD__)
                 all_tags=()
                 if [[ -f "$NOTES_TAGS_DB" ]]; then
                     while IFS= read -r t || [[ -n "$t" ]]; do
@@ -11810,17 +11891,40 @@ add_remove_tag_to_notes() {
                     continue
                 fi
                 # [NO TAG] / [ANY TAG] are not real tags: not offered here.
-                np_tag_menu "Add/Remove Tag - Choose Target Tag" "Choose the tag to add to / remove from the selected notes." "$NP_WIDTH" no_pinned all_tags 1 || continue
-                target_tag="$NP_PICKED_TAG"
+                if [[ "${actions[0]}" == "__TARGET_TAG__" ]]; then
+                    np_tag_menu "Add/Remove Tag - Choose Target Tag" "Choose the tag to add to / remove from the selected notes." "$NP_WIDTH" no_pinned all_tags 1 || continue
+                    tag_add="$NP_PICKED_TAG"
+                    tag_rm="$NP_PICKED_TAG"
+                else
+                    np_tag_menu "Add/Remove Tag - Choose Tag to Add" "Choose the tag to add to the selected notes (all registered tags)." "$NP_WIDTH" no_pinned all_tags 1 || continue
+                    tag_add="$NP_PICKED_TAG"
+                fi
+                ;;
+            __TARGET_TAG_REMOVE__)
+                # Only tags carried by the notes listed right now (tag filter + glob).
+                all_tags=()
+                if (( total > 0 )); then
+                    mapfile -t all_tags < <(printf '%s\n' "${NP_FILTERED[@]}" | nt_tags_of_lines)
+                fi
+                if (( ${#all_tags[@]} == 0 )); then
+                    whiptail --title "Attention" --msgbox "None of the listed notes has a tag to remove. Change the tag filter or the glob." 9 80
+                    continue
+                fi
+                np_tag_menu "Add/Remove Tag - Choose Tag to Remove" "Choose the tag to remove (tags of the listed notes only)." "$NP_WIDTH" no_pinned all_tags 1 || continue
+                tag_rm="$NP_PICKED_TAG"
                 ;;
             __add_target_tag__|__remove_target_tag__)
                 if [[ "${actions[0]}" == "__add_target_tag__" ]]; then
                     mode="add"; verb="Add"; prep="to"
+                    target_tag="$tag_add"; missing_item="__TARGET_TAG__"
+                    (( split )) && missing_item="__TARGET_TAG_ADD__"
                 else
                     mode="remove"; verb="Remove"; prep="from"
+                    target_tag="$tag_rm"; missing_item="__TARGET_TAG__"
+                    (( split )) && missing_item="__TARGET_TAG_REMOVE__"
                 fi
                 if [[ -z "$target_tag" ]]; then
-                    whiptail --title "Attention" --msgbox "No target tag chosen yet. Use __TARGET_TAG__ to choose the tag first." 9 80
+                    whiptail --title "Attention" --msgbox "No tag chosen yet. Use ${missing_item} to choose the tag first." 9 80
                     continue
                 fi
 
@@ -11899,7 +12003,18 @@ add_remove_tag_to_notes() {
                 ;;
         esac
     done
+
+    [[ -n "$src" ]] && rm -f -- "$src"
+    return 0
 }
+
+# Do Stuff by Tag -> Add/remove tag to notes (pool: all registered notes).
+add_remove_tag_to_notes() { nt_tag_engine all "${1:-}"; }
+
+# Do Stuff with Linked Notes in Project File / Shortlisted Projects ->
+# Add/remove tag to linked notes (pool: the notes linked to project $1).
+# Starts at [ANY TAG].
+add_remove_tag_to_linked_notes() { nt_tag_engine linked "[ANY TAG]" "$1"; }
 
 # Main menu function
 manage_notes() {
@@ -21732,8 +21847,7 @@ do_stuff_with_project_file() {
         note_menu_options+=("Open URL" "")
         note_menu_options+=("Link note" "")
         note_menu_options+=("Unlink note" "")
-        note_menu_options+=("Add tag to linked notes" "")
-        note_menu_options+=("Remove tag from linked notes" "")
+        note_menu_options+=("Add/remove tag to linked notes" "")
 
         local trunc_tag
 
@@ -21931,8 +22045,7 @@ do_stuff_with_project_file() {
         note_menu_options+=("Open URL" "")
         note_menu_options+=("Link note" "")
         note_menu_options+=("Unlink note" "")
-        note_menu_options+=("Add tag to linked notes" "")
-        note_menu_options+=("Remove tag from linked notes" "")
+        note_menu_options+=("Add/remove tag to linked notes" "")
 
         for line in "${filtered_linked_notes[@]}"; do
             [[ -z "$line" ]] && continue
@@ -22012,156 +22125,6 @@ do_stuff_with_project_file() {
             printf '%s' "$GOALS_SELECTED_NOTE_TAG"
         }
 
-        add_tag_to_notes_from_filtered() {
-            whiptail --title "Attention" --msgbox \
-"Step 1: Select tag to add.
-Step 2: Select multiple notes to add the tag to.
-
-Tag you have chosen will be added to the selected notes." 10 60
-            local notes_db="${NOTES_DB:-}"
-            local tags_db="${NOTES_TAGS_DB:-}"
-            local page_size="${PAGE_SIZE:-30}"
-
-            if [[ -z $notes_db || ! -r $notes_db || ! -w $notes_db ]]; then
-                printf 'ERROR: NOTES_DB must be set and writable: %s\n' "${notes_db:-<unset>}" >&2
-                return 1
-            fi
-
-            if [[ -z $tags_db || ! -r $tags_db ]]; then
-                printf 'ERROR: NOTES_TAGS_DB must be set and readable: %s\n' "${tags_db:-<unset>}" >&2
-                return 1
-            fi
-
-            if ! command -v whiptail >/dev/null 2>&1; then
-                printf 'ERROR: whiptail is not installed.\n' >&2
-                return 1
-            fi
-
-            if [[ $# -eq 0 ]]; then
-                printf 'ERROR: pass filtered note lines as arguments.\n' >&2
-                return 1
-            fi
-
-            local -a all_notes=("$@")
-            local total="${#all_notes[@]}"
-
-            (( total == 0 )) && {
-                whiptail --msgbox "No filtered notes found. Add a note and try again." 8 50
-                return 1
-            }
-
-            local page_count=$(( (total + page_size - 1) / page_size ))
-
-            local tmp_sel=""
-            local tmp_db=""
-            trap 'rm -f -- "$tmp_sel" "$tmp_db"' RETURN
-
-            local -a tag_menu=()
-            local tag
-            while IFS= read -r tag || [[ -n $tag ]]; do
-                [[ -n $tag ]] || continue
-                tag_menu+=("$tag" "")
-            done < "$tags_db"
-
-            if (( ${#tag_menu[@]} == 0 )); then
-                whiptail --msgbox "No note tags found. Add a tag and try again." 8 50
-                return 1
-            fi
-
-            local selected_tag
-            # Select tag: __FILTER__ narrows the tag list by a literal substring,
-            # __RESET_FILTER__ clears it.
-            local -a tag_list=()
-            local tk
-            for (( tk = 0; tk < ${#tag_menu[@]}; tk += 2 )); do
-                tag_list+=("${tag_menu[tk]}")
-            done
-            goals_select_note_tag_filter --title "Add Tag to Linked Notes - Step 1: Choose Tag" \
-                --prompt "Step 1: choose the tag to add to the notes" --pins "" \
-                --tags "${tag_list[@]}" || return 1
-            selected_tag="$GOALS_SELECTED_NOTE_TAG"
-
-            # Select notes: full note paths with their tags.
-            local -a all_paths=()
-            local ln_ ln_path_
-            for ln_ in "${all_notes[@]}"; do
-                IFS='|' read -r _ ln_path_ _ <<< "$ln_"
-                [[ -n "$ln_path_" ]] && all_paths+=("$ln_path_")
-            done
-
-            GOALS_NOTE_GLOB=""
-            GOALS_NOTE_TAGFILTER=""
-            local -A selected_paths=()
-            local sp_
-            while :; do
-                goals_pick_notes_multi "Add Tag to Linked Notes - Step 2: Choose Notes" "Step 2: choose the notes that will receive the tag '$selected_tag'" \
-                    "__add_tag__" "Add tag to selected notes" top \
-                    "${all_paths[@]}" || return 1
-
-                selected_paths=()
-                for sp_ in "${GOALS_PICKED_PATHS[@]}"; do selected_paths["$sp_"]=1; done
-
-                local selected_count="${#selected_paths[@]}"
-
-                if ! whiptail --title "Confirm" \
-                    --yesno "Add tag \"$selected_tag\" to $selected_count selected note(s)?" \
-                    10 70; then
-                    continue
-                fi
-
-                    tmp_sel=$(mktemp "${TMPDIR:-/tmp}/notes_sel.XXXXXX") || return 1
-                    tmp_db=$(mktemp "${notes_db}.XXXXXX") || { rm -f -- "$tmp_sel"; return 1; }
-
-                    {
-                        local p
-                        for p in "${!selected_paths[@]}"; do
-                            printf '%s\n' "$p"
-                        done
-                    } > "$tmp_sel"
-
-                    awk -F'|' -v OFS='|' -v tag="$selected_tag" -v selfile="$tmp_sel" '
-                        BEGIN {
-                            while ((getline p < selfile) > 0) sel[p] = 1
-                            close(selfile)
-                        }
-
-                        function has_tag(tags, tag,   n, a, i) {
-                            if (tags == "") return 0
-                            n = split(tags, a, /,/)
-                            for (i = 1; i <= n; i++) {
-                                if (a[i] == tag) return 1
-                            }
-                            return 0
-                        }
-
-                        function append_tag(tags, tag,   n, a, i, out) {
-                            if (tags == "") return tag
-                            n = split(tags, a, /,/)
-                            out = ""
-                            for (i = 1; i <= n; i++) {
-                                if (a[i] == "" || a[i] == tag) continue
-                                out = (out == "" ? a[i] : out "," a[i])
-                            }
-                            return (out == "" ? tag : out "," tag)
-                        }
-
-                        {
-                            if (sel[$2] && !has_tag($3, tag)) {
-                                $3 = append_tag($3, tag)
-                            }
-                            print
-                        }
-                    ' "$notes_db" > "$tmp_db" || { rm -f -- "$tmp_sel" "$tmp_db"; return 1; }
-
-                    mv -- "$tmp_db" "$notes_db" || { rm -f -- "$tmp_sel" "$tmp_db"; return 1; }
-                    rm -f -- "$tmp_sel"
-                    tmp_sel=""
-
-                    whiptail --msgbox "Tag \"$selected_tag\" added to selected notes." 8 60
-                    return 0
-            done
-        }
-
         retrieve_linked_notes() {
             local selected_project_path="$1"
             local project_line
@@ -22224,76 +22187,6 @@ Tag you have chosen will be added to the selected notes." 10 60
 
             # Print unique tags alphabetically
             printf '%s\n' "${!seen_tags[@]}" | sort
-        }
-
-        remove_linked_note_tag() {
-            local tag="$1"
-            shift
-
-            local matched_line
-            local title
-            local note_path
-            local note_tags
-            local rest
-            local new_tags
-            local current_tag
-            local found
-
-            # Nothing to process
-            [[ $# -eq 0 ]] && return 0
-
-            # Create a temporary file
-            local temp_file
-            temp_file=$(mktemp) || return 1
-
-            while IFS= read -r line; do
-                local should_update=false
-
-                # Check whether this line is one of the matched lines
-                for matched_line in "$@"; do
-                    if [[ "$line" == "$matched_line" ]]; then
-                        should_update=true
-                        break
-                    fi
-                done
-
-                if [[ "$should_update" == true ]]; then
-                    # NOTES_DB:
-                    # note title|note path|tag1,tag2|rest
-                    IFS='|' read -r title note_path note_tags rest <<< "$line"
-
-                    new_tags=""
-
-                    # Remove the requested tag
-                    local old_ifs="$IFS"
-                    IFS=','
-                    read -r -a tag_array <<< "$note_tags"
-                    IFS="$old_ifs"
-
-                    for current_tag in "${tag_array[@]}"; do
-                        [[ "$current_tag" == "$tag" ]] && continue
-
-                        if [[ -z "$new_tags" ]]; then
-                            new_tags="$current_tag"
-                        else
-                            new_tags+=",$current_tag"
-                        fi
-                    done
-
-                    # Reconstruct the line
-                    printf '%s|%s|%s|%s\n' \
-                        "$title" \
-                        "$note_path" \
-                        "$new_tags" \
-                        "$rest"
-                else
-                    # Leave all other lines unchanged
-                    printf '%s\n' "$line"
-                fi
-            done < "$NOTES_DB" > "$temp_file"
-
-            # Replace the original database
-            mv "$temp_file" "$NOTES_DB"
         }
 
         filter_linked_notes_by_tag() {
@@ -22827,154 +22720,10 @@ Tag you have chosen will be added to the selected notes." 10 60
         elif [[ "$selected_note_tag" == "Manage plan" ]]; then
             edit_plan "$selected_project_path" || continue
             continue
-        elif [[ "$selected_note_tag" == "Add tag to linked notes" ]]; then
-            mapfile -t filtered_linked_notes < <(get_current_filtered_linked_notes)
-            if ((${#filtered_linked_notes[@]} == 0)); then
-                whiptail --title "No Matching Notes" --msgbox \
-                    "No linked notes match the active filters." 8 60
-                continue
-            fi
-            add_tag_to_notes_from_filtered "${filtered_linked_notes[@]}"
-            continue
-        elif [[ "$selected_note_tag" == "Remove tag from linked notes" ]]; then
-            # Work only with notes that satisfy both active filters.
-            local notes_for_tag_workflow=()
-            mapfile -t notes_for_tag_workflow < <(get_current_filtered_linked_notes)
-
-            # ------------------------------------------------------------
-            # Retrieve tags from the relevant linked notes.
-            # ------------------------------------------------------------
-
-            local note_tags=()
-
-            mapfile -t note_tags < <(
-                retrieve_linked_note_tags "${notes_for_tag_workflow[@]}"
-            )
-
-            # Remove the last element if it's empty.
-            [[ -z "${note_tags[-1]}" ]] && unset 'note_tags[-1]'
-
-            if (( ${#note_tags[@]} == 0 )); then
-                whiptail \
-                    --title "No Matching Tags" \
-                    --msgbox "There are no matching tags." \
-                    10 50 \
-                    3>&1 1>&2 2>&3 </dev/tty >/dev/tty
-
-                continue
-            fi
-
-            # ------------------------------------------------------------
-            # Build tag menu.
-            # ------------------------------------------------------------
-
-            local chosen_tag_for_removal
-            local tag_menu_options=()
-            local tag
-
-            for tag in "${note_tags[@]}"; do
-                tag_menu_options+=("$tag" "")
-            done
-
-            # ------------------------------------------------------------
-            # Select tag.
-            # ------------------------------------------------------------
-
-            # if ! chosen_tag_for_removal=$(whiptail \
-            #     --title "Remove Linked Note Tag" \
-            #     --menu "Select a tag to remove:" \
-            #     20 80 10 \
-            #     "${tag_menu_options[@]}" \
-            #     3>&1 1>&2 2>&3 </dev/tty >/dev/tty
-            # ); then
-            #     continue
-            # fi
-
-            # Remove Linked Note Tag: __FILTER__ narrows the list by a literal
-            # substring, __RESET_FILTER__ clears it.
-            goals_select_note_tag_filter --title "Remove Tag from Linked Notes - Step 1: Choose Tag" \
-                --prompt "Step 1: choose the tag to remove" --pins "" \
-                --tags "${note_tags[@]}" || continue
-            chosen_tag_for_removal="$GOALS_SELECTED_NOTE_TAG"
-
-            # ------------------------------------------------------------
-            # Find NOTES_DB lines containing the selected tag, then
-            # extract the note path from field 2.
-            # ------------------------------------------------------------
-
-            local notes_with_selected_tag=()
-            local note_line
-            local note_path
-
-            while IFS= read -r note_line; do
-
-                [[ -z "$note_line" ]] && continue
-
-                # NOTES_DB format:
-                # title|path|tags|rest
-                IFS='|' read -r _ note_path _ _ <<< "$note_line"
-
-                [[ -n "$note_path" ]] &&
-                    notes_with_selected_tag+=("$note_path")
-
-            done < <(
-                filter_linked_notes_by_tag \
-                    "$chosen_tag_for_removal" \
-                    "${notes_for_tag_workflow[@]}"
-            )
-
-            if (( ${#notes_with_selected_tag[@]} == 0 )); then
-                whiptail \
-                    --title "No Matching Notes" \
-                    --msgbox \
-                    "There are no linked notes with the tag \"$chosen_tag_for_removal\"." \
-                    10 70 \
-                    3>&1 1>&2 2>&3 </dev/tty >/dev/tty
-
-                continue
-            fi
-
-            # ------------------------------------------------------------
-            # Paginated checklist settings.
-            # ------------------------------------------------------------
-
-            # Select notes: __REMOVE__ at the top, full note paths with their
-            # tags, glob (file name) and tag filters.
-            GOALS_NOTE_GLOB=""
-            GOALS_NOTE_TAGFILTER=""
-            local selected_notes_for_removal=()
-            local rm_path_ matching_line__
-            while :; do
-                goals_pick_notes_multi "Remove Tag from Linked Notes - Step 2: Choose Notes" \
-                    "Select notes to remove the tag \"$chosen_tag_for_removal\" from" \
-                    "__remove__" "Remove the tag from the selected notes" top \
-                    "${notes_with_selected_tag[@]}" || break
-
-                selected_notes_for_removal=()
-                for rm_path_ in "${GOALS_PICKED_PATHS[@]}"; do
-                    matching_line__=$(
-                        awk -F'|' -v path="$rm_path_" '$2 == path { print; exit }' "$NOTES_DB"
-                    )
-                    [[ -n "$matching_line__" ]] &&
-                        selected_notes_for_removal+=("$matching_line__")
-                done
-
-                if (( ${#selected_notes_for_removal[@]} == 0 )); then
-                    whiptail --title "No Notes Selected" --msgbox \
-                        "Select at least one note before choosing \"__remove__\"." 10 70
-                    continue
-                fi
-
-                if remove_linked_note_tag \
-                    "$chosen_tag_for_removal" \
-                    "${selected_notes_for_removal[@]}"
-                then
-                    whiptail --title "Tag Removed" --msgbox \
-                        "The tag \"$chosen_tag_for_removal\" has been removed from the selected notes." \
-                        10 80
-                    break
-                fi
-            done
+        elif [[ "$selected_note_tag" == "Add/remove tag to linked notes" ]]; then
+            # Checklist of the linked notes: __TARGET_TAG_ADD__ / __TARGET_TAG_REMOVE__,
+            # starts at [ANY TAG]. The list is redrawn from the databases afterwards.
+            add_remove_tag_to_linked_notes "$selected_project_path"
             continue
         elif [[ "$selected_note_tag" == "__FILTER_BY_TAG__" ]]; then
             # Offer [ANY TAG], [NO TAG] and the tags of the linked notes that match
@@ -26556,8 +26305,7 @@ do_stuff_shortlisted() {
         note_menu_options+=("Open URL" "")
         note_menu_options+=("Link note" "")
         note_menu_options+=("Unlink note" "")
-        note_menu_options+=("Add tag to linked notes" "")
-        note_menu_options+=("Remove tag from linked notes" "")
+        note_menu_options+=("Add/remove tag to linked notes" "")
 
         local trunc_tag
 
@@ -26755,8 +26503,7 @@ do_stuff_shortlisted() {
         note_menu_options+=("Open URL" "")
         note_menu_options+=("Link note" "")
         note_menu_options+=("Unlink note" "")
-        note_menu_options+=("Add tag to linked notes" "")
-        note_menu_options+=("Remove tag from linked notes" "")
+        note_menu_options+=("Add/remove tag to linked notes" "")
 
         for line in "${filtered_linked_notes[@]}"; do
             [[ -z "$line" ]] && continue
@@ -26836,156 +26583,6 @@ do_stuff_shortlisted() {
             printf '%s' "$GOALS_SELECTED_NOTE_TAG"
         }
 
-        add_tag_to_notes_from_filtered() {
-            whiptail --title "Attention" --msgbox \
-"Step 1: Select tag to add.
-Step 2: Select multiple notes to add the tag to.
-
-Tag you have chosen will be added to the selected notes." 10 60
-            local notes_db="${NOTES_DB:-}"
-            local tags_db="${NOTES_TAGS_DB:-}"
-            local page_size="${PAGE_SIZE:-30}"
-
-            if [[ -z $notes_db || ! -r $notes_db || ! -w $notes_db ]]; then
-                printf 'ERROR: NOTES_DB must be set and writable: %s\n' "${notes_db:-<unset>}" >&2
-                return 1
-            fi
-
-            if [[ -z $tags_db || ! -r $tags_db ]]; then
-                printf 'ERROR: NOTES_TAGS_DB must be set and readable: %s\n' "${tags_db:-<unset>}" >&2
-                return 1
-            fi
-
-            if ! command -v whiptail >/dev/null 2>&1; then
-                printf 'ERROR: whiptail is not installed.\n' >&2
-                return 1
-            fi
-
-            if [[ $# -eq 0 ]]; then
-                printf 'ERROR: pass filtered note lines as arguments.\n' >&2
-                return 1
-            fi
-
-            local -a all_notes=("$@")
-            local total="${#all_notes[@]}"
-
-            (( total == 0 )) && {
-                whiptail --msgbox "No filtered notes found. Add a note and try again." 8 50
-                return 1
-            }
-
-            local page_count=$(( (total + page_size - 1) / page_size ))
-
-            local tmp_sel=""
-            local tmp_db=""
-            trap 'rm -f -- "$tmp_sel" "$tmp_db"' RETURN
-
-            local -a tag_menu=()
-            local tag
-            while IFS= read -r tag || [[ -n $tag ]]; do
-                [[ -n $tag ]] || continue
-                tag_menu+=("$tag" "")
-            done < "$tags_db"
-
-            if (( ${#tag_menu[@]} == 0 )); then
-                whiptail --msgbox "No note tags found. Add a tag and try again." 8 50
-                return 1
-            fi
-
-            local selected_tag
-            # Select tag: __FILTER__ narrows the tag list by a literal substring,
-            # __RESET_FILTER__ clears it.
-            local -a tag_list=()
-            local tk
-            for (( tk = 0; tk < ${#tag_menu[@]}; tk += 2 )); do
-                tag_list+=("${tag_menu[tk]}")
-            done
-            goals_select_note_tag_filter --title "Add Tag to Linked Notes - Step 1: Choose Tag" \
-                --prompt "Step 1: choose the tag to add to the notes" --pins "" \
-                --tags "${tag_list[@]}" || return 1
-            selected_tag="$GOALS_SELECTED_NOTE_TAG"
-
-            # Select notes: full note paths with their tags.
-            local -a all_paths=()
-            local ln_ ln_path_
-            for ln_ in "${all_notes[@]}"; do
-                IFS='|' read -r _ ln_path_ _ <<< "$ln_"
-                [[ -n "$ln_path_" ]] && all_paths+=("$ln_path_")
-            done
-
-            GOALS_NOTE_GLOB=""
-            GOALS_NOTE_TAGFILTER=""
-            local -A selected_paths=()
-            local sp_
-            while :; do
-                goals_pick_notes_multi "Add Tag to Linked Notes - Step 2: Choose Notes" "Step 2: choose the notes that will receive the tag '$selected_tag'" \
-                    "__add_tag__" "Add tag to selected notes" top \
-                    "${all_paths[@]}" || return 1
-
-                selected_paths=()
-                for sp_ in "${GOALS_PICKED_PATHS[@]}"; do selected_paths["$sp_"]=1; done
-
-                local selected_count="${#selected_paths[@]}"
-
-                if ! whiptail --title "Confirm" \
-                    --yesno "Add tag \"$selected_tag\" to $selected_count selected note(s)?" \
-                    10 70; then
-                    continue
-                fi
-
-                    tmp_sel=$(mktemp "${TMPDIR:-/tmp}/notes_sel.XXXXXX") || return 1
-                    tmp_db=$(mktemp "${notes_db}.XXXXXX") || { rm -f -- "$tmp_sel"; return 1; }
-
-                    {
-                        local p
-                        for p in "${!selected_paths[@]}"; do
-                            printf '%s\n' "$p"
-                        done
-                    } > "$tmp_sel"
-
-                    awk -F'|' -v OFS='|' -v tag="$selected_tag" -v selfile="$tmp_sel" '
-                        BEGIN {
-                            while ((getline p < selfile) > 0) sel[p] = 1
-                            close(selfile)
-                        }
-
-                        function has_tag(tags, tag,   n, a, i) {
-                            if (tags == "") return 0
-                            n = split(tags, a, /,/)
-                            for (i = 1; i <= n; i++) {
-                                if (a[i] == tag) return 1
-                            }
-                            return 0
-                        }
-
-                        function append_tag(tags, tag,   n, a, i, out) {
-                            if (tags == "") return tag
-                            n = split(tags, a, /,/)
-                            out = ""
-                            for (i = 1; i <= n; i++) {
-                                if (a[i] == "" || a[i] == tag) continue
-                                out = (out == "" ? a[i] : out "," a[i])
-                            }
-                            return (out == "" ? tag : out "," tag)
-                        }
-
-                        {
-                            if (sel[$2] && !has_tag($3, tag)) {
-                                $3 = append_tag($3, tag)
-                            }
-                            print
-                        }
-                    ' "$notes_db" > "$tmp_db" || { rm -f -- "$tmp_sel" "$tmp_db"; return 1; }
-
-                    mv -- "$tmp_db" "$notes_db" || { rm -f -- "$tmp_sel" "$tmp_db"; return 1; }
-                    rm -f -- "$tmp_sel"
-                    tmp_sel=""
-
-                    whiptail --msgbox "Tag \"$selected_tag\" added to selected notes." 8 60
-                    return 0
-            done
-        }
-
         retrieve_linked_notes() {
             local selected_project_path="$1"
             local project_line
@@ -27048,76 +26645,6 @@ Tag you have chosen will be added to the selected notes." 10 60
 
             # Print unique tags alphabetically
             printf '%s\n' "${!seen_tags[@]}" | sort
-        }
-
-        remove_linked_note_tag() {
-            local tag="$1"
-            shift
-
-            local matched_line
-            local title
-            local note_path
-            local note_tags
-            local rest
-            local new_tags
-            local current_tag
-            local found
-
-            # Nothing to process
-            [[ $# -eq 0 ]] && return 0
-
-            # Create a temporary file
-            local temp_file
-            temp_file=$(mktemp) || return 1
-
-            while IFS= read -r line; do
-                local should_update=false
-
-                # Check whether this line is one of the matched lines
-                for matched_line in "$@"; do
-                    if [[ "$line" == "$matched_line" ]]; then
-                        should_update=true
-                        break
-                    fi
-                done
-
-                if [[ "$should_update" == true ]]; then
-                    # NOTES_DB:
-                    # note title|note path|tag1,tag2|rest
-                    IFS='|' read -r title note_path note_tags rest <<< "$line"
-
-                    new_tags=""
-
-                    # Remove the requested tag
-                    local old_ifs="$IFS"
-                    IFS=','
-                    read -r -a tag_array <<< "$note_tags"
-                    IFS="$old_ifs"
-
-                    for current_tag in "${tag_array[@]}"; do
-                        [[ "$current_tag" == "$tag" ]] && continue
-
-                        if [[ -z "$new_tags" ]]; then
-                            new_tags="$current_tag"
-                        else
-                            new_tags+=",$current_tag"
-                        fi
-                    done
-
-                    # Reconstruct the line
-                    printf '%s|%s|%s|%s\n' \
-                        "$title" \
-                        "$note_path" \
-                        "$new_tags" \
-                        "$rest"
-                else
-                    # Leave all other lines unchanged
-                    printf '%s\n' "$line"
-                fi
-            done < "$NOTES_DB" > "$temp_file"
-
-            # Replace the original database
-            mv "$temp_file" "$NOTES_DB"
         }
 
         filter_linked_notes_by_tag() {
@@ -27651,154 +27178,10 @@ Tag you have chosen will be added to the selected notes." 10 60
         elif [[ "$selected_note_tag" == "Manage plan" ]]; then
             edit_plan "$selected_project_path" || continue
             continue
-        elif [[ "$selected_note_tag" == "Add tag to linked notes" ]]; then
-            mapfile -t filtered_linked_notes < <(get_current_filtered_linked_notes)
-            if ((${#filtered_linked_notes[@]} == 0)); then
-                whiptail --title "No Matching Notes" --msgbox \
-                    "No linked notes match the active filters." 8 60
-                continue
-            fi
-            add_tag_to_notes_from_filtered "${filtered_linked_notes[@]}"
-            continue
-        elif [[ "$selected_note_tag" == "Remove tag from linked notes" ]]; then
-            # Work only with notes that satisfy both active filters.
-            local notes_for_tag_workflow=()
-            mapfile -t notes_for_tag_workflow < <(get_current_filtered_linked_notes)
-
-            # ------------------------------------------------------------
-            # Retrieve tags from the relevant linked notes.
-            # ------------------------------------------------------------
-
-            local note_tags=()
-
-            mapfile -t note_tags < <(
-                retrieve_linked_note_tags "${notes_for_tag_workflow[@]}"
-            )
-
-            # Remove the last element if it's empty.
-            [[ -z "${note_tags[-1]}" ]] && unset 'note_tags[-1]'
-
-            if (( ${#note_tags[@]} == 0 )); then
-                whiptail \
-                    --title "No Matching Tags" \
-                    --msgbox "There are no matching tags." \
-                    10 50 \
-                    3>&1 1>&2 2>&3 </dev/tty >/dev/tty
-
-                continue
-            fi
-
-            # ------------------------------------------------------------
-            # Build tag menu.
-            # ------------------------------------------------------------
-
-            local chosen_tag_for_removal
-            local tag_menu_options=()
-            local tag
-
-            for tag in "${note_tags[@]}"; do
-                tag_menu_options+=("$tag" "")
-            done
-
-            # ------------------------------------------------------------
-            # Select tag.
-            # ------------------------------------------------------------
-
-            # if ! chosen_tag_for_removal=$(whiptail \
-            #     --title "Remove Linked Note Tag" \
-            #     --menu "Select a tag to remove:" \
-            #     20 80 10 \
-            #     "${tag_menu_options[@]}" \
-            #     3>&1 1>&2 2>&3 </dev/tty >/dev/tty
-            # ); then
-            #     continue
-            # fi
-
-            # Remove Linked Note Tag: __FILTER__ narrows the list by a literal
-            # substring, __RESET_FILTER__ clears it.
-            goals_select_note_tag_filter --title "Remove Tag from Linked Notes - Step 1: Choose Tag" \
-                --prompt "Step 1: choose the tag to remove" --pins "" \
-                --tags "${note_tags[@]}" || continue
-            chosen_tag_for_removal="$GOALS_SELECTED_NOTE_TAG"
-
-            # ------------------------------------------------------------
-            # Find NOTES_DB lines containing the selected tag, then
-            # extract the note path from field 2.
-            # ------------------------------------------------------------
-
-            local notes_with_selected_tag=()
-            local note_line
-            local note_path
-
-            while IFS= read -r note_line; do
-
-                [[ -z "$note_line" ]] && continue
-
-                # NOTES_DB format:
-                # title|path|tags|rest
-                IFS='|' read -r _ note_path _ _ <<< "$note_line"
-
-                [[ -n "$note_path" ]] &&
-                    notes_with_selected_tag+=("$note_path")
-
-            done < <(
-                filter_linked_notes_by_tag \
-                    "$chosen_tag_for_removal" \
-                    "${notes_for_tag_workflow[@]}"
-            )
-
-            if (( ${#notes_with_selected_tag[@]} == 0 )); then
-                whiptail \
-                    --title "No Matching Notes" \
-                    --msgbox \
-                    "There are no linked notes with the tag \"$chosen_tag_for_removal\"." \
-                    10 70 \
-                    3>&1 1>&2 2>&3 </dev/tty >/dev/tty
-
-                continue
-            fi
-
-            # ------------------------------------------------------------
-            # Paginated checklist settings.
-            # ------------------------------------------------------------
-
-            # Select notes: __REMOVE__ at the top, full note paths with their
-            # tags, glob (file name) and tag filters.
-            GOALS_NOTE_GLOB=""
-            GOALS_NOTE_TAGFILTER=""
-            local selected_notes_for_removal=()
-            local rm_path_ matching_line__
-            while :; do
-                goals_pick_notes_multi "Remove Tag from Linked Notes - Step 2: Choose Notes" \
-                    "Select notes to remove the tag \"$chosen_tag_for_removal\" from" \
-                    "__remove__" "Remove the tag from the selected notes" top \
-                    "${notes_with_selected_tag[@]}" || break
-
-                selected_notes_for_removal=()
-                for rm_path_ in "${GOALS_PICKED_PATHS[@]}"; do
-                    matching_line__=$(
-                        awk -F'|' -v path="$rm_path_" '$2 == path { print; exit }' "$NOTES_DB"
-                    )
-                    [[ -n "$matching_line__" ]] &&
-                        selected_notes_for_removal+=("$matching_line__")
-                done
-
-                if (( ${#selected_notes_for_removal[@]} == 0 )); then
-                    whiptail --title "No Notes Selected" --msgbox \
-                        "Select at least one note before choosing \"__remove__\"." 10 70
-                    continue
-                fi
-
-                if remove_linked_note_tag \
-                    "$chosen_tag_for_removal" \
-                    "${selected_notes_for_removal[@]}"
-                then
-                    whiptail --title "Tag Removed" --msgbox \
-                        "The tag \"$chosen_tag_for_removal\" has been removed from the selected notes." \
-                        10 80
-                    break
-                fi
-            done
+        elif [[ "$selected_note_tag" == "Add/remove tag to linked notes" ]]; then
+            # Checklist of the linked notes: __TARGET_TAG_ADD__ / __TARGET_TAG_REMOVE__,
+            # starts at [ANY TAG]. The list is redrawn from the databases afterwards.
+            add_remove_tag_to_linked_notes "$selected_project_path"
             continue
         elif [[ "$selected_note_tag" == "__FILTER_BY_TAG__" ]]; then
             # Offer [ANY TAG], [NO TAG] and the tags of the linked notes that match
@@ -29910,7 +29293,7 @@ Use headings to break a large goal into areas of work, then add actionable tasks
 
 This is a particularly useful way to work on a project. Select a project and BABYRUS gathers the notes linked to it into one workspace. You can create a new linked note, link an existing note, unlink a note, and manage the project's plan without leaving that workspace.
 
-The linked-note list can be filtered by tag or narrowed with a glob; reset either filter to return to the broader list. You can add a tag to, or remove a tag from, the linked notes that match the current filters. You can open an associated asset or URL, and choose an individual linked note to view, copy, edit, print, manage its URL associations, open its assets, associate it with another project, or change its tags.
+The linked-note list can be filtered by tag or narrowed with a glob; reset either filter to return to the broader list. You can add or remove a tag to or from many linked notes at once with Add/remove tag to linked notes. You can open an associated asset or URL, and choose an individual linked note to view, copy, edit, print, manage its URL associations, open its assets, associate it with another project, or change its tags.
 
 This workflow is especially valuable for research, study and longer projects: keep the plan in the project file and keep supporting information in notes, then link the two. The note remains a note rather than becoming a duplicate embedded in each project.
 
